@@ -6,6 +6,7 @@ and position, white boxes drawn on the page, file structure and metadata.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -14,8 +15,19 @@ from pathlib import Path
 import pymupdf
 
 log = logging.getLogger(__name__)
+TEXT_ONLY = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 Rect = tuple[float, float, float, float]
+# A small file can unpack into something enormous. No honest statement comes near these limits.
+MAX_PAGES = 500
+MAX_PAGE_WORDS = 10_000
+MAX_PICTURE = 120_000_000  # pixels; phone cameras stop at about 108 million
+TOO_LARGE = "too large to read safely"
+FEW_WORDS = 12  # a page-sized picture with less text than this is a scan with a footer
+
+
+class TooLarge(Exception):
+    """The file would take too much memory or time to read."""
 
 
 @dataclass
@@ -59,6 +71,7 @@ class ParsedDoc:
     password_used: str | None = None
     ocr: bool = False  # words were read from page images, so fonts and write order are unknown
     tilt: dict[int, float] = field(default_factory=dict)  # slope removed from each scanned page
+    sha256: str = ""  # of the file as it was sent; a photo's `data` is a PDF made from it
 
     @property
     def has_text(self) -> bool:
@@ -83,12 +96,19 @@ def _strip_subset(name: str) -> str:
 
 
 def _eof_offsets(data: bytes) -> list[int]:
+    """Where each saved version of the file ends."""
+    # A file arranged for fast web viewing carries a %%EOF near its start too. Its header gives
+    # the length of the first full version (/L), so a marker before that isn't a version.
+    head = data[:1024]
+    length = re.search(rb"/L\s+(\d+)", head) if b"/Linearized" in head else None
+    first_end = min(int(length.group(1)), len(data)) if length else 0
     offsets = []
     for m in re.finditer(rb"%%EOF", data):
         end = m.end()
         while end < len(data) and data[end : end + 1] in (b"\r", b"\n"):
             end += 1
-        offsets.append(end)
+        if end >= first_end - 8:  # the length may or may not count the last line break
+            offsets.append(end)
     return offsets
 
 
@@ -110,22 +130,39 @@ def open_pdf(data: bytes, passwords: tuple[str, ...] | list[str] = ()) -> tuple[
 
 
 def _words_with_fonts(page: pymupdf.Page, page_no: int) -> list[Word]:
+    found = page.get_text("words", sort=False)
+    if len(found) > MAX_PAGE_WORDS:
+        raise TooLarge
     spans = []
-    for block in page.get_text("dict")["blocks"]:
+    for block in page.get_text("dict", flags=TEXT_ONLY)["blocks"]:
         for line in block.get("lines", []):
             for span in line["spans"]:
-                font = _strip_subset(span["font"])
-                spans.append((pymupdf.Rect(span["bbox"]), font, span["size"]))
+                spans.append((*span["bbox"], _strip_subset(span["font"]), span["size"]))
     out = []
-    for i, w in enumerate(page.get_text("words", sort=False)):
-        rect = pymupdf.Rect(w[:4])
-        centre = (rect.tl + rect.br) / 2
+    for i, w in enumerate(found):
+        x, y = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
         font, size = "", 0.0
-        for srect, sfont, ssize in spans:
-            if centre in srect:
+        for x0, y0, x1, y1, sfont, ssize in spans:
+            if x0 <= x < x1 and y0 <= y < y1:
                 font, size = sfont, ssize  # last match wins: spans drawn later sit on top
-        out.append(Word(w[4], page_no, tuple(rect), font, round(size, 2), i))
+        out.append(Word(w[4], page_no, tuple(w[:4]), font, round(size, 2), i))
     return out
+
+
+def _is_picture(page: pymupdf.Page, words: list[Word]) -> bool:
+    """Is this page a scan, whatever text the file also holds? Scanner programs add an
+    invisible text layer (their own reading, with its own mistakes) or a line of small print.
+    Neither is what the reviewer sees, so such a page is read again from the picture."""
+    if not words or not page.get_images():
+        return False
+    area = abs(page.rect)
+    if not any(abs(pymupdf.Rect(im["bbox"]) & page.rect) > 0.7 * area
+               for im in page.get_image_info()):
+        return False
+    if len(words) < FEW_WORDS:
+        return True
+    letters = [(len(s["chars"]), s["type"] == 3) for s in page.get_texttrace()]  # 3 = invisible
+    return sum(n for n, hidden in letters if hidden) > 0.9 * sum(n for n, _ in letters)
 
 
 def _white_boxes(page: pymupdf.Page) -> list[Rect]:
@@ -141,6 +178,22 @@ def _white_boxes(page: pymupdf.Page) -> list[Rect]:
     return boxes
 
 
+def _photo_to_pdf(data: bytes) -> bytes:
+    """Put a photo on a page of ordinary size. One point per pixel would make a phone photo
+    metres wide, far too large to read with limits meant for A4."""
+    mu = pymupdf.mupdf  # reads the header only, so an enormous picture costs nothing
+    size = mu.fz_new_image_from_buffer(mu.fz_new_buffer_from_copied_data(data))
+    w, h = size.w(), size.h()
+    if w * h > MAX_PICTURE:
+        raise TooLarge
+    long, short = (842, 595) if w > h else (595, 842)
+    scale = min(long / w, short / h)
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=max(1, w * scale), height=max(1, h * scale))
+        page.insert_image(page.rect, stream=data)
+        return doc.tobytes()
+
+
 def parse_pdf(
     source: str | Path | bytes, passwords: tuple[str, ...] | list[str] = (), name: str = ""
 ) -> ParsedDoc:
@@ -150,13 +203,15 @@ def parse_pdf(
         name = name or Path(source).name
     else:
         data = source
+    sent = hashlib.sha256(data).hexdigest()
     if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":  # a photo or screenshot
         try:
-            with pymupdf.open(stream=data) as img:
-                data = img.convert_to_pdf()
-        except Exception as exc:  # noqa: BLE001 - reported below as a file that can't open
+            data = _photo_to_pdf(data)
+        except Exception as exc:  # noqa: BLE001 - not a usable picture
             log.info("cannot read image: %s", type(exc).__name__)
-    pd = ParsedDoc(name=name or "upload.pdf", data=data)
+            why = TOO_LARGE if isinstance(exc, TooLarge) else "cannot open the picture"
+            return ParsedDoc(name or "upload", data, ok=False, error=why, sha256=sent)
+    pd = ParsedDoc(name=name or "upload.pdf", data=data, sha256=sent)
     pd.eof_offsets = _eof_offsets(data)
     pd.xref_stream = bool(re.search(rb"/Type\s*/XRef", data))
 
@@ -170,19 +225,44 @@ def parse_pdf(
 
     with doc:
         pd.page_count = doc.page_count
+        if doc.page_count > MAX_PAGES:
+            pd.ok, pd.error = False, TOO_LARGE
+            return pd
         pd.metadata = {k: (v or "") for k, v in (doc.metadata or {}).items()}
         pd.encryption = pd.metadata.get("encryption", "") or ""
-        pd.xmp = doc.get_xml_metadata() or ""
         pd.object_count = doc.xref_length()
-        for i, page in enumerate(doc):
-            pd.page_sizes.append((round(page.rect.width), round(page.rect.height)))
-            pd.words.append(_words_with_fonts(page, i))
-            pd.white_boxes.append(_white_boxes(page))
-            fonts = page.get_fonts()
-            pd.fonts.append({_strip_subset(f[3]) for f in fonts})
-            pd.font_objects.append([(f[0], _strip_subset(f[3])) for f in fonts])
-            pd.streams.append(len(page.get_contents()))
+        try:
+            pd.xmp = doc.get_xml_metadata() or ""
+        except Exception as exc:  # noqa: BLE001 - a damaged block counts as none
+            log.info("cannot read XMP: %s", type(exc).__name__)
+        for i in range(doc.page_count):
+            try:
+                facts = _page_facts(doc[i], i)
+            except TooLarge:
+                log.info("page %d is too large to read safely", i + 1)
+                pd.ok, pd.error = False, TOO_LARGE
+                return pd
+            except Exception as exc:  # noqa: BLE001 - a damaged page is kept as an empty one
+                log.info("cannot read page %d: %s", i + 1, type(exc).__name__)
+                facts = ((595, 842), [], [], [], 0)
+            size, words, boxes, fonts, streams = facts
+            pd.page_sizes.append(size)
+            pd.words.append(words)
+            pd.white_boxes.append(boxes)
+            pd.fonts.append({name for _, name in fonts})
+            pd.font_objects.append(fonts)
+            pd.streams.append(streams)
     return pd
+
+
+def _page_facts(page: pymupdf.Page, i: int) -> tuple:
+    """Size, words, white boxes, fonts and number of content streams of one page."""
+    if sum(im[2] * im[3] for im in page.get_images()) > MAX_PICTURE:
+        raise TooLarge
+    words = _words_with_fonts(page, i)
+    return ((round(page.rect.width), round(page.rect.height)),
+            [] if _is_picture(page, words) else words, _white_boxes(page),
+            [(f[0], _strip_subset(f[3])) for f in page.get_fonts()], len(page.get_contents()))
 
 
 def rows(words: list[Word], tol: float = 2.5) -> list[list[Word]]:
