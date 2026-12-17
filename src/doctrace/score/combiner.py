@@ -18,6 +18,7 @@ WEIGHTS = {
     "bank.row_unknown": 1.0,
     "bank.row_missing": 1.0,
     "bank.balance_differs": 1.0,
+    "bank.narration_differs": 0.6,
     "integrity.revision_change": 1.0,
     "integrity.hidden_text": 1.0,
     "integrity.running_balance": 0.95,
@@ -40,6 +41,7 @@ WEIGHTS = {
     "integrity.scan_patch": 0.8,
     "integrity.scan_origin": 1.0,
     "integrity.scan_unread": 1.0,
+    "integrity.scan_payslip": 1.0,
     "integrity.date_order": 0.6,
     "integrity.date_period": 0.6,
     "integrity.font_copies": 0.5,
@@ -66,6 +68,7 @@ WRAPPER = {"integrity.editor_metadata", "integrity.dates", "integrity.resave",
            "provenance.encryption", "provenance.pdf_version", "provenance.xref_stream",
            "provenance.has_xmp"}
 WRAPPER_CAP = 0.5
+FIRM = 0.3  # a finding about the content below this is a doubt, not a claim that it was changed
 
 
 @dataclass
@@ -73,6 +76,7 @@ class Score:
     risk: float
     reasons: list[tuple[Finding, float]]  # finding and its share of the risk, largest first
     wrapper_only: bool = False  # only the file's wrapper differs; nothing in its content does
+    content: bool = False  # something firm was found in the content, not only in the wrapper
 
 
 def combine(findings: list[Finding]) -> Score:
@@ -90,8 +94,9 @@ def combine(findings: list[Finding]) -> Score:
     risk = 1 - keep
     told = {f.check_id for f in best.values() if f.severity >= 0.2}
     wrapper_only = bool(told) and told <= WRAPPER
-    if wrapper_only:
+    content = any(f.severity >= FIRM and f.check_id not in WRAPPER for f in best.values())
+    if told and not content:
         risk = min(risk, WRAPPER_CAP)
     total = sum(p for _, p in parts) or 1.0
     reasons = sorted(((f, risk * p / total) for f, p in parts), key=lambda x: -x[1])
-    return Score(round(risk, 3), reasons, wrapper_only)
+    return Score(round(risk, 3), reasons, wrapper_only, content)

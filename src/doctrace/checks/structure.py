@@ -3,10 +3,13 @@ and text hidden under white boxes."""
 
 from __future__ import annotations
 
+import re
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 from doctrace.finding import Finding
-from doctrace.parse.pdf import ParsedDoc
+from doctrace.money import parse_amount
+from doctrace.parse.pdf import ParsedDoc, Word
 from doctrace.parse.revisions import recover
 from doctrace.parse.statement import Statement
 
@@ -27,8 +30,9 @@ def revisions(pd: ParsedDoc) -> list[Finding]:
         return []
     out = []
     revs = recover(pd)
-    changes = [(r, c) for r in revs for c in r.changes]
-    for _rev, ch in changes[:6]:
+    # the same change shows up against every version before it
+    changes = list({(c.page, c.old, c.new, c.bbox): c for r in revs for c in r.changes}.values())
+    for ch in changes[:6]:
         if ch.old and ch.new:
             msg = (f"An earlier version is still inside this file. On page {ch.page + 1}, "
                    f"'{_money(ch.old)}' was changed to '{_money(ch.new)}' after the file "
@@ -69,12 +73,31 @@ def editor_metadata(pd: ParsedDoc) -> list[Finding]:
                     "statement systems don't use these.", evidence={"field": k, "value": v})]
 
 
+def _moment(value: str) -> datetime | None:
+    """A PDF date as a moment in time. The two dates of one file can use different time zones
+    (09:00+05'30' and 03:30Z are the same moment). No zone is taken as Indian time."""
+    m = re.match(r"D:(\d{8,14})(?:([+-])(\d{2})'?(\d{2})?|(Z))?", value)
+    if not m:
+        return None
+    stamp, sign, hours, minutes, utc = m.groups()
+    offset = timedelta(hours=int(hours), minutes=int(minutes or 0)) if hours else (
+        timedelta(0) if utc else timedelta(hours=5, minutes=30))
+    try:
+        return datetime.strptime(stamp.ljust(14, "0"), "%Y%m%d%H%M%S").replace(
+            tzinfo=timezone(-offset if sign == "-" else offset))
+    except ValueError:
+        return None
+
+
 def dates(pd: ParsedDoc) -> list[Finding]:
     created = pd.metadata.get("creationDate", "")
     modified = pd.metadata.get("modDate", "")
     if not created or not modified or created == modified:
         return []
-    if modified[:16] < created[:16]:
+    made, changed = _moment(created), _moment(modified)
+    if not made or not changed or made == changed:
+        return []
+    if changed < made:
         return [Finding("integrity.dates", "integrity", 0.5,
                         "The file says it was modified before it was created.",
                         evidence={"created": created, "modified": modified})]
@@ -100,26 +123,42 @@ def hidden_text(pd: ParsedDoc, st: Statement | None) -> list[Finding]:
     """Text covered by a white box with different text written on top."""
     out = []
     seen = set()
-    pairs = list(st.hidden_words) if st else []
+    pairs = [(a, b) for a, b in st.hidden_words if _same_place(a, b)] if st else []
     for p, words in enumerate(pd.words):
         for box in pd.white_boxes[p] if p < len(pd.white_boxes) else []:
             under = sorted((w for w in words if _inside(w.bbox, box)), key=lambda w: w.order)
             # white table cells are normal; what matters is two words in the same spot
             for i, a in enumerate(under):
                 for b in under[i + 1:]:
-                    if a.text != b.text and _overlap(a.bbox, b.bbox) > 0.5:
+                    if a.text != b.text and _overlap(a.bbox, b.bbox) > 0.5 \
+                            and _same_place(a, b):
                         pairs.append((a, b))
     for hidden, visible in pairs:
         key = (hidden.page, round(hidden.bbox[0]), round(hidden.bbox[1]))
         if key in seen or hidden.text == visible.text:
             continue
+        box = any(_inside(hidden.bbox, b) for b in pd.white_boxes[hidden.page])
+        if not box and parse_amount(visible.text) is None and _width(visible) < _width(hidden) / 2:
+            continue  # most of the 'hidden' word still shows: two columns ran together
         seen.add(key)
+        how = "is covered by a white box and" if box else "is still in the file, and"
         out.append(Finding(
             "integrity.hidden_text", "integrity", 0.95,
-            f"On page {hidden.page + 1}, '{hidden.text}' is covered by a white box and "
+            f"On page {hidden.page + 1}, '{hidden.text}' {how} "
             f"'{visible.text}' is written on top of it.", hidden.page, visible.bbox,
             {"hidden": hidden.text, "visible": visible.text}))
     return out[:6]
+
+
+def _same_place(a: Word, b: Word) -> bool:
+    """Was one word written over the other? A long description that runs into the next column
+    overlaps it too, but starts somewhere else."""
+    both_amounts = parse_amount(a.text) is not None and parse_amount(b.text) is not None
+    return both_amounts or abs(a.bbox[0] - b.bbox[0]) <= 10
+
+
+def _width(w: Word) -> float:
+    return w.bbox[2] - w.bbox[0]
 
 
 def _overlap(a, b) -> float:

@@ -6,11 +6,13 @@ import gzip
 import json
 import re
 from collections import Counter
+from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 
+from doctrace.checks.timestamps import SLACK_DAYS
 from doctrace.finding import Finding
-from doctrace.money import grouping_style
+from doctrace.money import grouping_style, parse_amount
 from doctrace.parse.statement import Statement
 
 IFSC_FULL = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
@@ -53,8 +55,10 @@ def ifsc_registry(st: Statement, known_prefixes: frozenset[str] = frozenset()) -
 
 
 def ifsc(st: Statement) -> list[Finding]:
-    # a code always has digits; a label followed by a plain word is just layout
-    codes = [c for c in st.ifsc_labelled if any(ch.isdigit() for ch in c)]
+    # a code has letters and digits; a label followed by a plain word, or by the MICR code or
+    # customer number from the next column, is just layout
+    codes = [c for c in st.ifsc_labelled
+             if any(ch.isdigit() for ch in c) and any(ch.isalpha() for ch in c)]
     bad = [c for c in codes if not IFSC_FULL.match(c)]
     if not bad:
         return []
@@ -69,13 +73,16 @@ def references(st: Statement, ocr: bool = False) -> list[Finding]:
     for t in st.txns:
         for name, pattern, rule, desc in REFERENCES:
             m = pattern.search(t.narration)
+            if m and 2 * sum(ch.isdigit() for ch in m.group(1)) < len(m.group(1)):
+                continue  # a payee's name, such as NEFT/KIRAN/, not a reference
             total += bool(m)
             if m and not rule.match(m.group(1)):
                 bad.append((t, name, m.group(1), desc))
     if not bad or (ocr and len(bad) < 0.2 * total):  # a few misread digits prove nothing
         return []
     t, name, ref, desc = bad[0]
-    sev = 0.6 if len(bad) >= 2 else 0.3
+    # references on a scan aren't read a second time as the sums are, so they only add a question
+    sev = 0.6 if len(bad) >= 2 and not ocr else 0.3
     return [Finding("integrity.reference_format", "integrity", sev,
                     f"{len(bad)} transaction reference(s) don't follow Indian payment formats. "
                     f"For example, page {t.page + 1} line {t.line}: the {name} reference '{ref}' "
@@ -87,7 +94,7 @@ def date_order(st: Statement) -> list[Finding]:
     out = []
     dated = [t for t in st.txns if t.date]
     for a, b in zip(dated, dated[1:], strict=False):
-        if b.date < a.date:
+        if b.date < a.date and not b.gap_before:  # another account's table starts again
             out.append(Finding("integrity.date_order", "integrity", 0.5,
                                f"Page {b.page + 1}, line {b.line}: the date {b.date:%d-%m-%Y} "
                                f"comes before the previous line's date {a.date:%d-%m-%Y}.",
@@ -95,7 +102,8 @@ def date_order(st: Statement) -> list[Finding]:
             break
     if st.period:
         start, end = st.period
-        outside = [t for t in dated if not start <= t.date <= end]
+        late = timedelta(days=SLACK_DAYS)  # a card payment can be posted days after its date
+        outside = [t for t in dated if not start - late <= t.date <= end + late]
         if outside:
             t = outside[0]
             out.append(Finding("integrity.date_period", "integrity", 0.5,
@@ -110,7 +118,7 @@ def grouping(st: Statement) -> list[Finding]:
     words = [w for t in st.txns for w in t.amount_words]
     styles = [(w, grouping_style(w.text)) for w in words]
     big = [(w, s) for w, s in styles if s in ("indian", "western", "plain")
-           and float(w.text.replace(",", "")) >= 100000]
+           and parse_amount(w.text) >= 100000]
     if len(big) < 5:
         return []
     common, _ = Counter(s for _, s in big).most_common(1)[0]

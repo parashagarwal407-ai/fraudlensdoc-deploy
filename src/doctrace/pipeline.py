@@ -11,7 +11,7 @@ from doctrace.checks import balance, formats, income, payslip, scan, structure, 
 from doctrace.finding import Finding
 from doctrace.parse import ocr
 from doctrace.parse.payslip import Payslip, is_payslip, parse_payslip
-from doctrace.parse.pdf import ParsedDoc, parse_pdf
+from doctrace.parse.pdf import TOO_LARGE, ParsedDoc, parse_pdf
 from doctrace.parse.statement import Statement, parse_statement
 from doctrace.provenance.fingerprint import ProvenanceModel
 from doctrace.rings.dna import dna_tokens
@@ -34,7 +34,8 @@ class Report:
     action: Action = "continue"
     dna: set[str] = field(default_factory=set)
     seconds: float = 0.0
-    # after an AA comparison: "matches", "differs", "partly read" or "other account"
+    # after an AA comparison: "matches", "rows match", "differs", "partly covered",
+    # "partly read" or "other account"
     bank_check: str = ""
     rows_reread: int = 0  # scanned rows whose numbers were read again before judging them
 
@@ -57,6 +58,8 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
     rep = Report(pd.name, "unreadable", pd)
     if not pd.ok:
         msg = ("The file is locked; enter its password to check it." if pd.needs_password
+               else "The file is too large to read safely. Ask for a smaller copy, or for the "
+                    "bank's original PDF." if pd.error == TOO_LARGE
                else "The file can't be opened as a PDF. Damaged files need a manual review.")
         rep.findings = [Finding("integrity.unreadable", "integrity", 0.5 if not
                                 pd.needs_password else 0.0, msg)]
@@ -68,7 +71,8 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
         if is_payslip(pd):
             rep.kind = "payslip"
             rep.payslip = parse_payslip(pd)
-            rep.findings += payslip.run(rep.payslip, statement)
+            found = payslip.run(rep.payslip, statement)
+            rep.findings += scan.payslip(found) if pd.ocr else found
             rep.findings += structure.run(pd, None)
         else:
             rep.kind = "statement"
@@ -89,8 +93,10 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
                 rep.findings += model.check(pd, rep.bank)
     rep.score = combine(rep.findings)
     rep.action = route(rep.risk)
+    if rep.kind == "unreadable" and rep.action == "continue":
+        rep.action = "aa_step_up"  # nothing was checked, so there's nothing to clear it with
     # A file that only passed through another program holds no trace of a forger. Without this,
     # an honest agent who compresses every customer's PDF would look like a ring.
-    rep.dna = set() if rep.score.wrapper_only else dna_tokens(pd, rep.findings)
+    rep.dna = dna_tokens(pd, rep.findings) if rep.score.content else set()
     rep.seconds = round(time.perf_counter() - t0, 3)
     return rep
