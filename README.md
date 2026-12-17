@@ -133,7 +133,7 @@ A file that was only re-saved by another program carries no Forgery DNA. Before 
 - Writing-order analysis.
 - Incremental revision inspection.
 - Document structure analysis.
-- Scans and photos: offline OCR rechecks every sum, and numbers pasted onto a scan are spotted by their missing paper grain.
+- Scans and photos: offline OCR rechecks every sum, which is what catches a number painted onto a scan. A number typed over a scan in a PDF editor can also be spotted by its missing paper grain.
 
 ### Financial Consistency Checks
 
@@ -176,7 +176,7 @@ A file that was only re-saved by another program carries no Forgery DNA. Before 
 - **Live challenge:** take a genuine fictional statement, edit it any way you like, and see what is caught.
 - Case notes in which every piece of evidence cites its finding.
 - Sign-in with a password and an authenticator code.
-- A decision log that shows if an old entry was changed.
+- A decision log that shows if an old entry was changed, as long as a later one is still there. Keeping the latest seal elsewhere also shows if the newest entries were removed.
 - An HTTP API for lenders' own systems.
 
 ---
@@ -194,6 +194,7 @@ FraudLensDoc uses a modular pipeline that separates document-level analysis from
                            v
                   PDF PARSING LAYER
               Metadata, Text, Fonts, Pages
+         (scans: offline OCR reads them first)
                            |
              +-------------+-------------+
              |             |             |
@@ -209,6 +210,9 @@ FraudLensDoc uses a modular pipeline that separates document-level analysis from
              v             v             v
         DOCUMENT RISK SCORE       APPLICATION GRAPH
           (Noisy-OR)                (NetworkX)
+       (+ advisory ML second
+        opinion; AA comparison
+        when a bank record exists)
              |                          |
              |                          |
              +------------+-------------+
@@ -296,7 +300,7 @@ Equivalently:
 R = 1 - ∏(1 - p_i), for i = 1 to n
 ```
 
-The implementation derives each finding's contribution from its severity and configured rule weight before combining the evidence.
+The implementation derives each finding's contribution from its severity and configured rule weight before combining the evidence. Repeated findings from the same check count once (the strongest).
 
 ### Example
 
@@ -325,12 +329,14 @@ This calculation increases the combined score when additional evidence is presen
 
 ### Suggested actions
 
-| Action | Meaning |
-| --- | --- |
-| Continue | The current checks did not identify significant warning signals. |
-| Account Aggregator Step-up | Obtain bank-sourced verification where available. |
-| Manual Review | A reviewer should investigate the supporting findings. |
-| Hold for Investigation | Pause the workflow while strong document or group-level concerns are investigated. |
+| Action | Document risk | Meaning |
+| --- | --- | --- |
+| Continue | below 0.25 | The current checks did not identify significant warning signals. |
+| Account Aggregator Step-up | 0.25 to 0.55 | Obtain bank-sourced verification where available. |
+| Manual Review | 0.55 to 0.9 | A reviewer should investigate the supporting findings. |
+| Hold for Investigation | 0.9 or more | Pause the workflow while strong document or group-level concerns are investigated. |
+
+A document in a group whose ring score is 0.5 or more goes to Manual Review, or to Hold if its own risk is 0.55 or more.
 
 FraudLensDoc does not automatically reject borrowers or make credit decisions.
 
@@ -366,12 +372,14 @@ The dashboard is designed to support human investigation rather than replace it.
 | PyMuPDF | PDF parsing and structural inspection |
 | Streamlit | Reviewer interface |
 | Plotly | Interactive visualizations |
+| pandas | Tables in the reviewer app |
 | NetworkX | Application relationship graphs |
 | MinHash | Document signature similarity |
 | RapidOCR and ONNX Runtime | Reading scans offline |
 | OpenCV | Simulating scans for the stress test |
 | CatBoost | Learned second opinion, explained with SHAP values |
-| FastAPI | HTTP API |
+| FastAPI and Uvicorn | HTTP API |
+| qrcode | QR code for authenticator sign-in |
 | pytest | Automated testing |
 | Ruff | Code quality and linting |
 | Docker | Containerized execution |
@@ -415,7 +423,10 @@ python -m venv .venv
 ```bash
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+pip install -e .
 ```
+
+The second command installs the `doctrace` package itself. The benchmark scripts, the API and `python -m doctrace.security.auth` need it. Clean installs of both commands were tested on Python 3.11 (macOS); `ruff check .` and `pytest` pass afterwards.
 
 ---
 
@@ -427,7 +438,7 @@ pip install -r requirements.txt
 streamlit run app/streamlit_app.py
 ```
 
-Streamlit will provide a local URL in the terminal. Open it in your browser.
+Streamlit will provide a local URL in the terminal. Open it in your browser. On a first start the app builds the fictional-bank demo data itself (about 2 minutes). Running the two benchmark commands below first does the same thing.
 
 ### Require sign-in (optional)
 
@@ -472,25 +483,25 @@ python -m bench.evaluate
 
 ```bash
 python -m bench.batch    # 14 fictional applications to upload on the Rings page, a few seconds
-python -m bench.stress   # scans and forgeries built to beat the checks, about 10 minutes
-python -m bench.learn    # trains the second opinion, about 3 minutes
+python -m bench.stress   # scans and forgeries built to beat the checks, about 8 to 10 minutes
+python -m bench.learn    # trains the second opinion, about 1 to 2 minutes (it overwrites the saved model)
 ```
 
 ### Held-out evaluation workflow
 
-Prepare the held-out evaluation:
+The nine fictional originals, the answer sheet and the instructions for the editor are already in `bench/heldout_test/`. The editors are listed in `bench/config.toml`. To rebuild them (same seed, same text; the PDF bytes differ):
 
 ```bash
 python -m bench.heldout prepare
 ```
 
-Run the scoring step:
+Someone outside the team edits the originals by hand and saves the results under `bench/heldout_test/edited/` and `resaved/`, as `INSTRUCTIONS.md` says. Those edited files are not in the repository, so no held-out result is reported here. Then run the scoring step:
 
 ```bash
 python -m bench.heldout score
 ```
 
-Refer to `bench/config.toml` and the `bench/heldout_test/` directory for the corresponding configuration and evaluation data.
+Until the edited files exist, every editor shows "not done".
 
 ---
 
@@ -506,6 +517,12 @@ Run the application:
 
 ```bash
 docker run --rm -p 8501:8501 fraudlensdoc
+```
+
+Reviewer accounts and the decision log are lost when that container stops. To keep them, and to answer only this computer:
+
+```bash
+docker run --rm -p 127.0.0.1:8501:8501 -v fraudlens-var:/app/var fraudlensdoc
 ```
 
 Open:
@@ -534,9 +551,13 @@ The reported benchmark includes:
 | Reconstructed statements | 30 |
 | Edited payslips | 30 |
 
+The generator is seeded (`--seed 7`): two runs give the same manifest, application stream and trained provenance model, and the same text and metadata in every PDF. The PDF bytes differ between runs.
+
+Half of the genuine statements and payslips (the training split, 60 of each) train the provenance model. Every result below uses only the test split: 60 genuine statements, their 60 edited copies, 30 rebuilt statements, 60 genuine payslips and 30 edited payslips. Data set: FraudLensDoc-Bench v0.2 (fictional banks, generated, seed 7). Nothing is measured on real documents in these tables.
+
 ### Bank statement evaluation
 
-Reported results:
+Reported results (FraudLensDoc-Bench, test split):
 
 | Method | Edited statements detected | Reconstructed statements detected | Genuine statements falsely flagged |
 | --- | ---: | ---: | ---: |
@@ -545,6 +566,8 @@ Reported results:
 | Balance-only baseline | 40/60 | 0/30 | 0/60 |
 
 ### Edited-line localization
+
+Data: FraudLensDoc-Bench, test split. "Correctly localized" means a finding names the edited page and the old or new amount.
 
 | Editing method | Flagged | Correctly localized |
 | --- | ---: | ---: |
@@ -572,7 +595,8 @@ What this shows:
 - **A perfect edit beats every file check (0 of 15).** Only the bank's own record catches it. [docs/LIMITS.md](docs/LIMITS.md) explains why no file check ever could.
 - **No genuine scan was accused.** All 60 were sent for a better copy, because a scan can't prove its origin.
 - **A careful edit that is then printed and scanned is stopped but not proved** (0 of 8 accused, 8 of 8 stopped).
-- The scan reader got the date, amount and balance right on 3,533 of 3,546 rows (99.6%).
+- The scan reader got the date, amount and balance right on 3,533 of 3,546 rows (99.6%) of the 60 genuine scans.
+- The perfect edit could be made on 15 of the 20 sampled statements; the other 5 had fewer than two salary credits and were skipped, so the row counts 15.
 
 The same people wrote the attacks and the checks, so real forgeries may do better than these.
 
@@ -586,9 +610,11 @@ A CatBoost model was trained on 420 separate fictional files. Each forgery kit w
 | Genuine files flagged, as downloaded | 0/60 | 0/60 |
 | Genuine files flagged after a harmless program re-saved them | 49/60 | 0/60 |
 
-The rules catch more, so they decide and the model only advises. The last row showed our rules were too harsh on honest people: 26 of those 60 files used to reach manual review. Since then, evidence about the file's wrapper alone can lead at most to an Account Aggregator step-up, so all 49 get a request for a better copy and none is accused.
+The rules catch more, so they decide and the model only advises. The comparison favours the rules, which were developed on these same kits; the model never saw the kit it was tested on. The learned model flagged none of the 24 forgeries made with the bank's exact software, or of the 24 from one ring kit; the rules flagged 17 of the first and all of the second. The harmless re-saves in the last row use the same four program names as the training set, so that row doesn't test unfamiliar programs. The last row showed our rules were too harsh on honest people: 26 of those 60 files used to reach manual review. Since then, evidence about the file's wrapper alone can lead at most to an Account Aggregator step-up, so all 49 get a request for a better copy and none is accused.
 
 ### Payslip evaluation
+
+Data: FraudLensDoc-Bench, test split.
 
 | Metric | Reported result |
 | --- | ---: |
@@ -599,11 +625,12 @@ The rules catch more, so they decide and the model only advises. The last row sh
 
 | Metric | Reported result |
 | --- | ---: |
-| Median processing time, PDF | 0.17 seconds |
-| Slowest processing time, PDF | 0.37 seconds |
-| One scanned statement of 2 pages | about 4 to 5 seconds |
+| Median processing time, PDF | 0.06 to 0.18 seconds |
+| Slowest processing time, PDF | 0.26 to 0.55 seconds |
+| One scanned statement of 2 or 3 pages, run alone | about 4 seconds (3.5 to 4.4) |
+| Scanned statements, 3 running at once | median 11 to 15 seconds each |
 
-These figures were reported for a particular laptop-based benchmark environment and should not be interpreted as universal processing performance.
+Data: the 60 test-split genuine statements, 60 edited and 30 rebuilt ones, and the stream's applications, all fictional. The ranges come from separate runs of `bench.evaluate` and `bench.stress` on the same laptop, once with other programs running. They should not be interpreted as universal processing performance.
 
 ### Fraud-ring evaluation
 
@@ -627,10 +654,12 @@ The reported private evaluation included:
 - 4 externally edited statements, of which 1 was unreadable.
 - 3 readable edited statements flagged.
 - 5 reconstructed statements flagged.
-- 2,753 genuine transaction rows.
+- 2,771 genuine transaction rows compared with the row before.
 - 0 false balance breaks.
 
 Rerun on 17 December 2026 with version 0.2: the same counts. The new reference-date check fired on 3 of the 5 reconstructed statements, which were made before the check existed, and on 0 of the 10 genuine ones. One other new check (the same UPI reference with different amounts) wrongly flagged a genuine statement, so it was removed.
+
+Rerun on 18 December 2026 after a code review: the same documents flagged (0 of 10 genuine, all 5 reconstructed, all 4 edited, with the unreadable one sent to an Account Aggregator step-up). The table reader now also reads 18 closing transactions it used to skip because of a summary box on the last page, so 2,771 rows are compared instead of 2,753. All of them add up.
 
 This is a small preliminary evaluation and should not be treated as evidence of generalizable real-world detection accuracy.
 
@@ -643,6 +672,8 @@ The benchmark results are controlled experimental results. They do not establish
 - Generalization across all PDF editors.
 - Production-level false-positive rates.
 - Calibrated fraud probabilities.
+
+Other caveats about these tables: the same team wrote the fictional banks, the forgery kits and the checks. The rebuilt fakes in the first table name their own software, so even the metadata-only baseline finds all of them; the stress test's "bank's exact software" row is the harder case. The 30 edited payslips come from the first 30 test applicants, which covers two of the three fictional banks.
 
 Further testing on independently labelled, representative datasets is necessary.
 
@@ -673,16 +704,22 @@ doctrace-rings/
 │       └── aa.py
 │
 ├── bench/
-│   ├── generate.py
+│   ├── generate.py      fictional banks, tampered copies, simulated stream
 │   ├── evaluate.py
 │   ├── stress.py
 │   ├── learn.py
+│   ├── batch.py         ready-made batch for the Rings page
+│   ├── heldout.py       held-out editor test
+│   ├── banks.py, people.py, tamper.py
+│   ├── evaluate_private.py   private data only; prints counts and check names
 │   ├── config.toml
 │   └── heldout_test/
 │
 ├── tests/
 │
+├── .github/workflows/ci.yml
 ├── requirements.txt
+├── pyproject.toml
 ├── Dockerfile
 ├── README.md
 └── LICENSE
@@ -716,8 +753,8 @@ Organizations deploying the system must independently assess their legal, securi
 
 FraudLensDoc is an experimental prototype. Its current limitations include:
 
-1. **No file check can catch every forgery:** A perfect edit inside the file passes every file check. Only the bank's own record settles it. [docs/LIMITS.md](docs/LIMITS.md) explains why and shows the measurement.
-   - **Scans:** A scan can't prove its origin, so it never gets "Continue". Scan results come from simulated scans, not real scanners.
+1. **No file check can catch every forgery:** A perfect edit inside the file passes every file check. Only the bank's own record settles the transactions, and even that doesn't check the name or account number yet. [docs/LIMITS.md](docs/LIMITS.md) explains why and shows the measurement.
+   - **Scans:** A scan can't prove its origin, so it never gets "Continue" on its own; it needs a match with the bank's record. Scan results come from simulated scans, not real scanners.
 2. **Reference coverage:** Bank provenance analysis depends on the availability and quality of local bank reference profiles.
 3. **Heuristic scoring:** The risk score is not a calibrated probability of fraud.
 4. **Graph interpretation:** Graph relationships can produce misleading connections, particularly when identifiers are missing, shared, or common.
