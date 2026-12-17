@@ -149,7 +149,7 @@ def applications(details: list[Details], reports: list[Report],
         a.dsa, a.employer, a.device = a.dsa or agent, a.employer or employer, a.device or device
         if rep.risk > a.risk:
             a.risk, a.dna = rep.risk, set(rep.dna)
-            a.wrapper_only = bool(rep.score and rep.score.wrapper_only)
+            a.doubt_only = bool(rep.score and not rep.score.looks_edited)
     return list(out.values())
 
 
@@ -157,12 +157,11 @@ def find_rings(batch: list[Application], earlier: list[Application], link_earlie
                ) -> tuple[list[Cluster], list[Application]]:
     """Groups that hold at least one application from the batch, and the applications compared.
 
-    Earlier applications always tell large employers from little-known ones. They join the
-    groups only when `link_earlier` is set.
+    Earlier applications always show which employers are large and which phones are busy. They
+    join the groups only when `link_earlier` is set.
     """
     if not link_earlier:
-        seen = Counter(a.employer for a in earlier)
-        return score_clusters(build_graph(batch, seen)), batch
+        return score_clusters(build_graph(batch, earlier)), batch
     # an uploaded ID may repeat an earlier one; keep them apart, whatever else is named
     taken = {a.app_id for a in batch} | {a.app_id for a in earlier}
     mine = {a.app_id for a in batch}
@@ -175,9 +174,9 @@ def find_rings(batch: list[Application], earlier: list[Application], link_earlie
                 app_id += " (earlier)"
             taken.add(app_id)
         old.append(Application(app_id, a.dsa, a.employer, a.device, a.risk, a.dna,
-                               a.wrapper_only))
+                               a.doubt_only))
     everyone = [*batch, *old]
-    groups = [c for c in score_clusters(build_graph(everyone)) if mine & set(c.members)]
+    groups = [c for c in score_clusters(build_graph(everyone)) if mine & {*c.members, *c.loose}]
     for rank, c in enumerate(groups, 1):
         c.cid = rank
     return groups, everyone

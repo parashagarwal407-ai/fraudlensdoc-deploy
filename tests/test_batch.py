@@ -73,7 +73,7 @@ def test_honest_agent_using_one_program_is_not_a_ring(docs, tmp_path):
         rep = analyze(path, docs["model"])
         assert rep.score.wrapper_only and not rep.dna
         who = (f"H{i}", "DSA-1", f"Employer {i}", f"D{i}", rep.risk)
-        now.append(Application(*who, rep.dna, rep.score.wrapper_only))
+        now.append(Application(*who, rep.dna, not rep.score.looks_edited))
         before.append(Application(*who, dna_tokens(rep.parsed, rep.findings)))  # the old rule
     assert score_clusters(build_graph(now)) == []
     (old,) = score_clusters(build_graph(before))

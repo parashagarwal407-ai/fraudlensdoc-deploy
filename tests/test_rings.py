@@ -1,7 +1,7 @@
 """Rings: coordinated applications score high; a family sharing a phone does not."""
 
 from doctrace.rings.dna import minhash, similarity
-from doctrace.rings.graph import Application, build_graph, score_clusters
+from doctrace.rings.graph import Application, build_graph, explain, place, score_clusters
 
 
 def test_minhash_similarity():
@@ -33,8 +33,6 @@ def test_same_tool_alone_is_not_a_ring():
 
 
 def test_new_upload_joins_the_ring_that_shares_its_kit():
-    from doctrace.rings.graph import place
-
     kit = {"tool:FastFix Editor", "font:Helvetica-Oblique", "method:hidden_text"}
     ring = [Application(f"R{i}", "DSA-9", "Shree Ganesh Traders", f"D{i % 2}", 0.9, kit)
             for i in range(5)]
@@ -84,3 +82,76 @@ def test_one_agent_spelled_two_ways_still_counts_once():
             for i in range(6)]
     (group,) = score_clusters(build_graph(apps))
     assert group.parts["one_agent"] == 1.0
+
+
+# ------------------------------------------- shared phones and weak links (all simulated)
+KIT = {"tool:FastFix Editor", "font:Helvetica-Oblique", "method:hidden_text"}
+
+
+def _ring(phones=2):
+    """Five applications, one with a clean document, sharing phones, an employer and an agent."""
+    return [Application(f"R{i}", "DSA-9", "Shree Ganesh Traders", f"P{i % phones}",
+                        0.9 if i else 0.0, KIT if i else set()) for i in range(5)]
+
+
+def _held(apps, earlier=()):
+    return {m for c in score_clusters(build_graph(apps, earlier)) if c.score >= 0.5
+            for m in c.members}
+
+
+def _cafe(n, phone="P0", risk=0.0, doubt=False):
+    return [Application(f"H{i}", f"DSA-{i % 6}", f"Firm {i}", phone, risk, set(), doubt)
+            for i in range(n)]
+
+
+def test_a_cafe_phone_neither_hides_a_ring_nor_drags_in_its_customers():
+    ring = _ring()
+    for customers in (_cafe(25), _cafe(25, risk=0.3, doubt=True), _cafe(25, risk=0.5, doubt=True)):
+        assert _held(ring + customers) == {a.app_id for a in ring}
+    # earlier applications show the phone is busy even when this batch holds one customer
+    assert _held(ring + _cafe(1), earlier=_cafe(25)) == {a.app_id for a in ring}
+
+
+def test_an_agents_phone_used_for_every_customer_links_nobody():
+    apps = [Application(f"H{i}", "DSA-5", f"Firm {i}", "AGENT", 0.4 if i < 5 else 0.0)
+            for i in range(30)]
+    assert score_clusters(build_graph(apps)) == []
+
+
+def test_forged_documents_from_one_busy_phone_are_still_linked():
+    forged = [Application(f"L{i}", f"DSA-{i}", f"Employer {i}", "P0", 0.9) for i in range(3)]
+    (group,) = score_clusters(build_graph(forged + _cafe(25)))
+    assert group.members == ["L0", "L1", "L2"] and not group.loose
+
+
+def test_one_link_to_a_ring_does_not_hold_a_clean_application():
+    ring = _ring()
+    cousin = Application("H1", "DSA-2", "Big Company", "P1", 0.0)
+    (group,) = score_clusters(build_graph([*ring, cousin]))
+    assert group.loose == ["H1"] and group.members == [a.app_id for a in ring]
+    assert "1 clean application(s)" in explain(group)
+    group, links = place(cousin, ring)
+    assert group.loose == ["H1"] and links  # still shown to the reviewer
+    # two links, or a document that looks edited, do count
+    for insider in (Application("H1", "DSA-2", "Shree Ganesh Traders", "P1", 0.0),
+                    Application("H1", "DSA-2", "Big Company", "P1", 0.7)):
+        assert "H1" in _held([*ring, insider])
+
+
+def test_a_chain_of_single_links_is_dropped_too():
+    chain = [Application("H1", "DSA-2", "Tiny Firm", "P1", 0.0),
+             Application("H2", "DSA-3", "Tiny Firm", "X", 0.0)]
+    assert _held(_ring() + chain) == {a.app_id for a in _ring()}
+
+
+def test_an_honest_link_does_not_turn_two_strangers_into_a_ring():
+    forgers = [Application(f"L{i}", f"DSA-{i}", f"Employer {i}", f"Q{i}", 0.9, KIT)
+               for i in range(2)]
+    assert _held([*forgers, Application("H1", "DSA-7", "Firm", "Q0", 0.0)]) == set()
+
+
+def test_a_family_that_sends_photos_is_not_a_ring():
+    family = [Application(f"F{i}", "DSA-1", "Tiny Shop", "HOME", 0.3, set(), True)
+              for i in range(4)]
+    (group,) = score_clusters(build_graph(family))
+    assert group.size == 4 and group.score < 0.5
