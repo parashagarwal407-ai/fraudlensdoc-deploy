@@ -169,3 +169,62 @@ def test_api(docs, monkeypatch):
     assert client.post("/v1/check", files=files).status_code == 401
     r = client.post("/v1/check", files=files, headers={"X-API-Key": "k" * 20})
     assert r.status_code == 200 and r.json()["findings"] and "[F1" in r.json()["case_note"]
+
+def test_audit_checkpoint_initializes_from_intact_log(tmp_path):
+    log = AuditLog(
+        tmp_path / "log.jsonl",
+        tmp_path / "checkpoint.json",
+    )
+    log.record("asha", "ab" * 32, "hold", "hold")
+
+    assert log.verify() is None
+    assert log.verify_checkpoint() is None
+
+    log.initialize_checkpoint()
+
+    assert log.verify_checkpoint() is True
+
+
+def test_audit_checkpoint_detects_log_tampering(tmp_path):
+    log = AuditLog(
+        tmp_path / "log.jsonl",
+        tmp_path / "checkpoint.json",
+    )
+    log.record("asha", "ab" * 32, "hold", "hold")
+    log.initialize_checkpoint()
+
+    rows = log.path.read_text(encoding="utf-8").splitlines()
+    entry = json.loads(rows[0])
+    entry["decision"] = "continue"
+    rows[0] = json.dumps(entry)
+    log.path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    assert log.verify() == 1
+    assert log.verify_checkpoint() is False
+
+
+def test_audit_checkpoint_updates_after_new_decision(tmp_path):
+    log = AuditLog(
+        tmp_path / "log.jsonl",
+        tmp_path / "checkpoint.json",
+    )
+    log.record("asha", "ab" * 32, "hold", "hold")
+    log.initialize_checkpoint()
+
+    log.record("asha", "cd" * 32, "continue", "continue")
+
+    assert log.verify() is None
+    assert log.verify_checkpoint() is True
+    assert len(log.entries()) == 2
+
+
+def test_audit_checkpoint_refuses_overwrite(tmp_path):
+    log = AuditLog(
+        tmp_path / "log.jsonl",
+        tmp_path / "checkpoint.json",
+    )
+    log.record("asha", "ab" * 32, "hold", "hold")
+    log.initialize_checkpoint()
+
+    with pytest.raises(FileExistsError):
+        log.initialize_checkpoint()
