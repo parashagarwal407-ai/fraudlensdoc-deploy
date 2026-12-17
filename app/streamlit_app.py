@@ -27,7 +27,16 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 from doctrace import aa  # noqa: E402
 from doctrace.casenote import case_note  # noqa: E402
 from doctrace.checks import income  # noqa: E402
-from doctrace.export import STATUS_LABELS, status, summary_row, to_record  # noqa: E402
+from doctrace.export import (  # noqa: E402
+    STATUS_LABELS,
+    UNCHECKED,
+    markdown_safe,
+    statement_for,
+    status,
+    summary_row,
+    to_csv_bytes,
+    to_record,
+)
 from doctrace.money import format_inr  # noqa: E402
 from doctrace.parse.pdf import parse_pdf  # noqa: E402
 from doctrace.parse.statement import parse_statement  # noqa: E402
@@ -177,13 +186,19 @@ def show_report(rep: Report, key: str) -> None:
     st.caption(EXPLAIN[rep.action] + " The reviewer decides; nothing is rejected automatically.")
     if rep.bank_check == "matches":
         st.success("Every transaction matches the bank's own record. That settles the doubts "
-                   "about the file itself.")
+                   "about the transactions. Check the name and account number too.")
+    elif rep.bank_check == "rows match":
+        st.warning("Every amount matches the bank's own record, but something else here couldn't "
+                   "be settled by it. See the evidence below.")
+    elif rep.bank_check == "partly covered":
+        st.info("No difference from the bank's record was found, but that record covers only "
+                "part of this statement's dates, so this isn't a full match.")
     elif rep.bank_check == "other account":
         st.warning("The bank data shares almost no rows with this document. It's probably for "
                    "another account or period, so nothing was concluded from it.")
     elif rep.bank_check == "partly read":
-        st.info("No difference from the bank's record was found, but some rows of this scan "
-                "couldn't be read, so this isn't a full match.")
+        st.info("No difference from the bank's record was found, but some rows here couldn't "
+                "be read, so this isn't a full match.")
     if rep.score.wrapper_only and not rep.bank_check:
         st.info("Only the file's wrapper differs; nothing in its content looks changed. Removing "
                 "a password or forwarding a file does this too, so ask for a fresh copy rather "
@@ -200,14 +215,15 @@ def show_report(rep: Report, key: str) -> None:
             st.success("No warning signs found.")
         for f, share in shown:
             where = f" · page {f.page + 1}" if f.page is not None else ""
-            st.markdown(f"**{f.message}**  \n<span style='color:#5b6472;font-size:0.85rem'>"
+            st.markdown(f"**{markdown_safe(f.message)}**  \n"
+                        f"<span style='color:#5b6472;font-size:0.85rem'>"
                         f"{CHECK_NAMES[f.layer]}{where} · adds {share:.2f} to the risk · "
                         f"{f.check_id}</span>", unsafe_allow_html=True)
         listed = {id(f) for f, _ in shown}
         more = [f for f in rep.findings if f.severity >= 0.2 and id(f) not in listed]
         if more:
             with st.expander(f"{len(more)} more like these"):
-                st.markdown("\n".join(f"- {f.message}" for f in more[:40]))
+                st.markdown("\n".join(f"- {markdown_safe(f.message)}" for f in more[:40]))
         facts(rep)
     with right:
         if rep.parsed.ok and rep.parsed.page_count:
@@ -238,17 +254,18 @@ def facts(rep: Report) -> None:
         second = learned.opinion(rep.findings)
         if second:
             p, why = second
-            with st.expander(f"Second opinion from machine learning: {100 * p:.0f}% likely "
-                             "forged"):
+            with st.expander(f"Second opinion from machine learning: score {p:.2f} out of 1"):
                 st.markdown("CatBoost, trained on fictional forgeries, weighing the same "
-                            "evidence. It advises; it never changes the suggested action.")
+                            "evidence. A higher score means more like the forgeries it was trained "
+                            "on; it isn't the chance that this file is forged. It advises; it "
+                            "never changes the suggested action.")
                 if why:
                     st.dataframe(pd.DataFrame(
                         [{"Evidence": k, "Push (SHAP)": round(v, 2)} for k, v in why]),
                         hide_index=True, width="stretch")
     if rep.dna:
         st.markdown("**Forgery DNA** (traces that link this document to others made the "
-                    "same way): " + ", ".join(f"`{t}`" for t in sorted(rep.dna)))
+                    "same way): " + ", ".join(f"`{t.replace('`', '')}`" for t in sorted(rep.dna)))
 
 
 def bank_record_panel(rep: Report, key: str) -> Report:
@@ -268,10 +285,10 @@ def bank_record_panel(rep: Report, key: str) -> Report:
     return rep
 
 
-def decision_panel(rep: Report, key: str) -> None:
+def decision_panel(rep: Report, key: str, ring: str = "") -> None:
     """Case note, findings download and the reviewer's recorded decision."""
     st.subheader("Finish the case")
-    note = case_note(rep, bank_names().get(rep.bank or "", ""))
+    note = case_note(rep, bank_names().get(rep.bank or "", ""), ring)
     c1, c2 = st.columns(2)
     c1.download_button("Download case note", note, f"{Path(rep.name).stem}_case_note.md",
                        "text/markdown", key=f"note_{key}", width="stretch")
@@ -288,18 +305,25 @@ def decision_panel(rep: Report, key: str) -> None:
             if choice != rep.action and not why.strip():
                 st.error("Add a reason, because this differs from the suggested action.")
             else:
-                e = LOG.record(st.session_state.get("user", "demo reviewer"),
-                               hashlib.sha256(rep.parsed.data).hexdigest(), rep.action, choice,
-                               why.strip())
-                st.success(f"Recorded as entry {e['n']} in the decision log.")
+                who = st.session_state.get("user", "demo reviewer")
+                sha = rep.parsed.sha256
+                same = (who, sha, rep.action, choice, why.strip())
+                last = st.session_state.get("last_decision")
+                if last and last[0] == same:  # a second click on the same button
+                    st.info(f"Already recorded as entry {last[1]} in the decision log.")
+                else:
+                    e = LOG.record(who, sha, rep.action, choice, why.strip())
+                    st.session_state["last_decision"] = (same, e["n"])
+                    st.success(f"Recorded as entry {e['n']} in the decision log.")
 
 
-def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> None:
-    """Where this document would sit among earlier applications."""
+def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> str:
+    """Where this document would sit among earlier applications. Returns the same finding in
+    plain words for the case note ("" when nothing is linked)."""
     st.subheader("Compare with earlier applications")
     if not (OUT / "stream.csv").exists() or rep.score is None:
         st.caption("No earlier applications on this machine.")
-        return
+        return ""
     apps = stream_apps()
     st.caption(f"Earlier applications: the simulated stream of {len(apps)} fictional loan "
                "applications. Add this application's details to check shared agents, "
@@ -317,7 +341,7 @@ def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> 
     if not links:
         st.success("No links to earlier applications: no shared forgery kit, device or "
                    "little-known employer.")
-        return
+        return ""
     by_id = {a.app_id: a for a in apps}
     kinds = {"kit": "same forgery kit", "device": "same device", "employer": "same employer"}
     rows = [{"Application": other,
@@ -328,11 +352,16 @@ def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> 
     st.markdown(f"Linked directly to **{len(links)}** earlier application(s):")
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
                  height=min(300, 38 + 35 * len(rows)))
+    text = (f"Linked directly to {len(links)} earlier application(s) in the simulated stream: "
+            + ", ".join(other for other, _ in links[:10]) + ("…" if len(links) > 10 else "")
+            + ".")
     if group is None:
-        return
+        return text
     before, after = route(rep.risk), route(rep.risk, group.score)
     line = (f"Together they form a group of **{group.size}** with ring score "
             f"**{group.score:.2f}**: {explain(group)}")
+    text += (f" Together they form a group of {group.size} with ring score {group.score:.2f}: "
+             f"{explain(group)}")
     if group.score >= RING_HOLD:
         st.error(line + (f" On its own this file would be '{LABELS[before]}'; as part of this "
                          f"group the suggested action is **{LABELS[after]}**."
@@ -340,7 +369,11 @@ def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> 
     else:
         st.info(line + f" That's below the {RING_HOLD} line, so the group alone doesn't "
                        "change the suggested action.")
+    if group.score >= RING_HOLD and after != before:
+        text += (f" On its own this file would be '{LABELS[before]}'; as part of this group the "
+                 f"suggested action is '{LABELS[after]}'.")
     st.plotly_chart(group_figure(group, [*apps, new]), width="stretch", key=f"fig_{key}")
+    return text
 
 
 def page_upload() -> None:
@@ -383,17 +416,21 @@ def page_upload() -> None:
         reports = [check(f.getvalue(), f.name) for f in files]
         # A payslip is checked against a bank statement uploaded with it.
         statements = [r for r in reports if r.kind == "statement" and r.statement]
+        paired: dict[str, str] = {}
         if statements:
-            pair = statements[0]
-            reports = [check(f.getvalue(), f.name, pair.statement, pair.name)
-                       if r.kind == "payslip" else r for f, r in zip(files, reports, strict=True)]
+            for i, (f, r) in enumerate(zip(files, reports, strict=True)):
+                if r.kind == "payslip":
+                    pair = statement_for(r, statements)
+                    reports[i] = check(f.getvalue(), f.name, pair.statement, pair.name)
+                    paired[f.name] = pair.name
     st.session_state["reports"] = fresh  # forget files that were removed
 
     by_status = [status(r) for r in reports]
     if any(s == "locked" for s in by_status):
         st.warning("Some files are locked. Enter the password above to check them.")
-    if any(r.kind == "payslip" for r in reports) and statements:
-        st.caption(f"Payslips were checked against {statements[0].name}.")
+    if paired:
+        st.caption("Each payslip was checked against an uploaded statement: " + "; ".join(
+            f"{n} with {s}" for n, s in paired.items()) + ".")
 
     rows = [summary_row(r, names) for r in reports]
     for row, s in zip(rows, by_status, strict=True):
@@ -401,25 +438,28 @@ def page_upload() -> None:
     pick = 0
     if len(reports) > 1:
         df = pd.DataFrame(rows)
+        df["Pages"] = df["Pages"].astype("Int64")  # whole numbers, also in the CSV
         action_counts(by_status.count)
         st.dataframe(df, hide_index=True, width="stretch", column_config={"Risk": RISK_BAR})
-        st.download_button("Download summary (CSV)", df.to_csv(index=False).encode(),
-                           "summary.csv", "text/csv")
+        st.download_button("Download summary (CSV)", to_csv_bytes(df), "summary.csv", "text/csv")
         order = sorted(range(len(reports)), key=lambda i: -reports[i].risk)
         pick = st.selectbox("Open a file", order, format_func=lambda i: f"{rows[i]['File']}  ·  "
                             f"{rows[i]['Suggested action']}")
     st.divider()
     rep = reports[pick]
     s = status(rep)
-    if s in ("locked", "unreadable", "no_text"):
+    if s in UNCHECKED:
         st.warning(f"{ICONS[s]} {STATUS_LABELS[s]}. " + rep.findings[0].message)
         return
+    # keyed by the file's content, so a typed detail, page or reason never carries over to
+    # whichever file lands in the same position next
+    key = f"upload_{rep.parsed.sha256[:10]}"
     slot = st.container()
-    rep = bank_record_panel(rep, f"upload_{pick}")
+    rep = bank_record_panel(rep, key)
     with slot:
-        show_report(rep, f"upload_{pick}")
-    ring_panel(rep, f"upload_{pick}")
-    decision_panel(rep, f"upload_{pick}")
+        show_report(rep, key)
+    ring_text = ring_panel(rep, key)
+    decision_panel(rep, key, ring_text)
 
 
 def action_counts(count) -> None:
@@ -436,6 +476,14 @@ def challenge_files() -> dict[str, str]:
     rows = [r["file"] for r in load_manifest() if r["set"] == "genuine" and r["split"] == "test"
             and r["bank"] == "nfb"]
     return {f"Statement {i}": f for i, f in enumerate(rows[:6], 1)}
+
+
+@st.cache_resource(show_spinner=False)
+def challenge_truths() -> list[tuple]:
+    """The handed-out statements as the bank would report them (simulated Account Aggregator
+    data), read once instead of on every click."""
+    return [(t, aa.load(aa.dump(t))) for t in
+            (parse_statement(parse_pdf(OUT / f)) for f in challenge_files().values())]
 
 
 def page_challenge() -> None:
@@ -459,31 +507,30 @@ def page_challenge() -> None:
         up = st.file_uploader("Your version", type=["pdf", "jpg", "jpeg", "png"], key="challenge")
     if up is None:
         return
-    key = hashlib.sha1(up.getvalue()).hexdigest()
+    key = hashlib.sha1(up.getvalue() + up.name.encode()).hexdigest()
     if st.session_state.get("challenge_key") != key:
         with st.spinner("Checking"):
             st.session_state["challenge_rep"] = analyze(up.getvalue(), load_model(), name=up.name)
         st.session_state["challenge_key"] = key
     rep = st.session_state["challenge_rep"]
     st.divider()
-    if status(rep) in ("locked", "unreadable", "no_text"):
+    if status(rep) in UNCHECKED:
         st.warning(STATUS_LABELS[status(rep)] + ". " + rep.findings[0].message)
         return
     # whichever statement was handed out, find the one this file came from
-    truths = [parse_statement(parse_pdf(OUT / f)) for f in files.values()]
-    shared = [aa.overlap(rep.statement, aa.load(aa.dump(t))) if rep.statement else 0.0
-              for t in truths]
-    truth = truths[shared.index(max(shared))]
+    truths = challenge_truths()
+    shared = [aa.overlap(rep.statement, t[1]) if rep.statement else 0.0 for t in truths]
+    truth = truths[shared.index(max(shared))][1]
     settle = st.toggle("Compare with the bank's own record (simulated Account Aggregator reply)",
                        help="In real use this comes from the bank, with the applicant's consent.")
     if settle:
         alone = rep.action
-        rep = aa.verify(rep, aa.load(aa.dump(truth)))
+        rep = aa.verify(rep, truth)
         if rep.bank_check == "differs" and alone == "continue":
             st.error("The file alone looked clean. The bank's own record shows what was changed. "
                      "This is why doubts go to an Account Aggregator check.")
-    show_report(rep, "challenge")
-    ring_panel(rep, "challenge")
+    show_report(rep, f"challenge_{key[:10]}")
+    ring_panel(rep, f"challenge_{key[:10]}")
 
 
 def page_samples() -> None:
@@ -513,7 +560,7 @@ def page_samples() -> None:
                    f"{row['old']} → {row['new']}.")
     data = (OUT / row["file"]).read_bytes()
     rep = analyze(data, load_model(), statement=pair, name=row["file"])
-    show_report(rep, "sample")
+    show_report(rep, f"sample_{label}")
     ring_panel(rep, f"sample_{label}", details)
 
 
@@ -610,15 +657,18 @@ def batch_rings() -> None:
     details = [batch.Details(**{k: "" if pd.isna(v) else str(v) for k, v in r.items()})
                for r in edited.to_dict("records")]
     # a payslip is checked against the statement in the same application
-    statements = {d.application: r for d, r in zip(details, reports, strict=True)
+    def app_of(d: batch.Details) -> str:
+        return (d.application.strip() or d.file).casefold()
+
+    statements = {app_of(d): r for d, r in zip(details, reports, strict=True)
                   if r.kind == "statement" and r.statement}
-    reports = [check(n, data, statements[d.application])
-               if r.kind == "payslip" and d.application in statements else r
+    reports = [check(n, data, statements[app_of(d)])
+               if r.kind == "payslip" and app_of(d) in statements else r
                for (n, data), d, r in zip(docs, details, reports, strict=True)]
     st.session_state["batch_reports"] = fresh  # forget files that were removed
 
     unread = [f"{r.name} ({STATUS_LABELS[status(r)].lower()})" for r in reports
-              if status(r) in ("locked", "unreadable", "no_text")]
+              if status(r) in UNCHECKED]
     if unread:
         st.warning("Not checked: " + ", ".join(unread) + ". They can still be linked by the "
                    "details in the table.")
@@ -645,33 +695,35 @@ def batch_rings() -> None:
     else:
         st.success(f"No ring found among your {len(apps)} applications."
                    + (" Some are connected, but not strongly enough to act on." if groups else ""))
-    unchecked = {d.application for d, r in zip(details, reports, strict=True)
-                 if status(r) in ("locked", "unreadable", "no_text")}
+    # an application is "not checked" only when none of its files could be read
+    checked = {app_of(d) for d, r in zip(details, reports, strict=True)
+               if status(r) not in UNCHECKED}
+    unchecked = {app_of(d) for d in details} - checked
     rows = []
     for a in apps:
         c = in_ring.get(a.app_id)
         own, final = route(a.risk), route(a.risk, c.score if c else None)
-        rows.append({"Application": a.app_id, "Document risk": max(a.risk, 0.0),
-                     "Checked alone": ("⚪ Not checked" if a.app_id in unchecked
+        skipped = a.app_id.casefold() in unchecked
+        rows.append({"Application": a.app_id,
+                     "Document risk": None if skipped else max(a.risk, 0.0),
+                     "Checked alone": ("⚪ Not checked" if skipped
                                        else f"{ICONS[own]} {LABELS[own]}"),
-                     "Suggested action": ("⚪ Not checked" if a.app_id in unchecked and not c
+                     "Suggested action": ("⚪ Not checked" if skipped and not c
                                           else f"{ICONS[final]} {LABELS[final]}"),
                      "Ring": f"Group {c.cid}" if c else "",
                      **({"Answer key": answers.get(a.app_id, "")} if use_sample else {}),
                      "Loan agent": a.dsa, "Employer": a.employer, "Device ID": a.device})
-    df = pd.DataFrame(sorted(rows, key=lambda r: (r["Ring"] == "", -r["Document risk"])))
+    df = pd.DataFrame(sorted(rows, key=lambda r: (r["Ring"] == "", -(r["Document risk"] or 0))))
     st.dataframe(df, hide_index=True, width="stretch", height=min(560, 38 + 35 * len(df)),
                  column_config={"Document risk": RISK_BAR})
-    st.download_button("Download results (CSV)", df.to_csv(index=False).encode(),
-                       "batch-results.csv", "text/csv")
+    st.download_button("Download results (CSV)", to_csv_bytes(df), "batch-results.csv", "text/csv")
     if not groups:
         return
     st.subheader("The network")
-    pick = st.selectbox("Show group", range(len(groups)), key="batch_group",
-                        format_func=lambda i: f"Group {groups[i].cid}: {groups[i].size} "
-                        f"applications, ring score {groups[i].score:.2f}"
-                        + (" (suspected ring)" if groups[i].score >= RING_HOLD else ""))
-    c = groups[pick]
+    # the labels are the options, so the box never shows a group's old size or score
+    labels = [f"Group {g.cid}: {g.size} applications, ring score {g.score:.2f}"
+              + (" (suspected ring)" if g.score >= RING_HOLD else "") for g in groups]
+    c = groups[labels.index(st.selectbox("Show group", labels, key="batch_group"))]
     if c.score >= RING_HOLD:
         st.markdown(explain(c))
     else:
@@ -795,15 +847,19 @@ def page_log() -> None:
     st.header("Decision log")
     st.markdown("Each entry is locked to the one before it, so changing an old decision shows. "
                 "It stores the file's fingerprint and the decision, never the document.")
-    rows = LOG.entries()
-    if not rows:
-        st.info("No decisions yet. Record one at the end of a document check.")
-        return
-    broken = LOG.verify()
+    rows, broken = LOG.entries(), LOG.verify()
     if broken:
-        st.error(f"Entry {broken} or the one before it was changed after it was recorded.")
-    else:
-        st.success(f"{len(rows)} entries, all intact. Latest seal: {LOG.head[:16]}")
+        st.error(f"Entry {broken} or the one before it was changed or damaged after it was "
+                 "recorded.")
+    if not rows:
+        if not broken:
+            st.info("No decisions yet. Record one at the end of a document check.")
+        return
+    if not broken:
+        st.success(f"{len(rows)} entries, each fitting the one before. Latest seal: "
+                   f"{LOG.head[:16]}")
+        st.caption("Keep a copy of the latest seal somewhere else. It shows if the newest "
+                   "entries are ever removed, which the log can't show on its own.")
     if st.session_state.get("role") == "reviewer":
         rows = [r for r in rows if r["user"] == st.session_state["user"]]
     st.dataframe(pd.DataFrame([{
