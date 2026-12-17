@@ -131,6 +131,7 @@ A relationship is a lead for human review, not proof of fraudulent coordination.
 - Writing-order analysis.
 - Incremental revision inspection.
 - Document structure analysis.
+- Scans and photos: offline OCR rechecks every sum, and numbers pasted onto a scan are spotted by their missing paper grain.
 
 ### Financial Consistency Checks
 
@@ -138,6 +139,15 @@ A relationship is a lead for human review, not proof of fraudulent coordination.
 - Transaction sequence checks.
 - Payslip arithmetic checks.
 - Salary component consistency checks.
+- Payment dates hidden in references: a 22-character NEFT/RTGS reference contains its own date, and older-style UPI references do too. Invented references usually don't.
+- IFSC codes checked against [Razorpay's open branch list](https://github.com/razorpay/ifsc) (MIT).
+- Salary months that don't fit the usual pattern.
+
+### Bank Record Comparison (Account Aggregator step-up)
+
+- Compares a statement, row by row, with the bank's own data in Account Aggregator form.
+- Names each changed, added or missing transaction.
+- Live data needs a regulated lender, so the demo uses a simulated reply. See [docs/LIMITS.md](docs/LIMITS.md).
 
 ### Provenance Analysis
 
@@ -160,6 +170,11 @@ A relationship is a lead for human review, not proof of fraudulent coordination.
 - Risk assessment.
 - Evidence inspection.
 - Application relationship visualization.
+- **Live challenge:** take a genuine fictional statement, edit it any way you like, and see what is caught.
+- Case notes in which every piece of evidence cites its finding.
+- Sign-in with a password and an authenticator code.
+- A decision log that shows if an old entry was changed.
+- An HTTP API for lenders' own systems.
 
 ---
 
@@ -214,6 +229,9 @@ FraudLensDoc uses a modular pipeline that separates document-level analysis from
 | Signature Similarity | Uses MinHash similarity to compare document signatures across applications. |
 | Application Graph | Uses NetworkX to represent relationships between applications and identify potentially coordinated groups. |
 | Risk Combiner | Combines document-level evidence into a heuristic risk score using a Noisy-OR calculation. |
+| Scan Reader | Turns scanned pages into positioned words with offline OCR, and re-reads any number that breaks a sum. |
+| Second Opinion | A CatBoost model weighs the same evidence and explains itself with SHAP. It advises and never changes the action. |
+| Bank Record Comparison | Compares the document with Account Aggregator data when a lender has it. |
 | Action Router | Uses the available document and group-level findings to suggest a review action. |
 | Reviewer Dashboard | Presents findings, evidence, document comparisons and application relationships through Streamlit and Plotly. |
 
@@ -238,7 +256,11 @@ The codebase is separated into the following areas:
 - `src/doctrace/checks/` — Integrity and financial consistency checks.
 - `src/doctrace/provenance/` — Bank reference-profile comparison.
 - `src/doctrace/rings/` — Forgery DNA and application graph analysis.
-- `src/doctrace/score/` — Document risk-score calculation.
+- `src/doctrace/score/` — Document risk-score calculation and the learned second opinion.
+- `src/doctrace/aa.py` — Comparison with the bank's own record.
+- `src/doctrace/security/` — Sign-in and the decision log.
+- `api/` — HTTP API.
+- `docs/LIMITS.md` — What can't be done, with evidence.
 - `bench/` — Synthetic data generation and evaluation.
 - `tests/` — Automated tests.
 - `LICENSE` — MIT licence governing the project's distribution.
@@ -309,7 +331,9 @@ This calculation increases the combined score when additional evidence is presen
 
 FraudLensDoc does not automatically reject borrowers or make credit decisions.
 
-Account Aggregator integration is not currently implemented. The prototype only recommends it as a possible verification step.
+If only the file's wrapper differs (software name, dates, password protection) and nothing in its content looks changed, the strongest suggestion is the Account Aggregator step-up. Honest people cause those differences too.
+
+The comparison with Account Aggregator data is built and tested with simulated replies. Receiving live data requires a regulated lender.
 
 ---
 
@@ -341,6 +365,10 @@ The dashboard is designed to support human investigation rather than replace it.
 | Plotly | Interactive visualizations |
 | NetworkX | Application relationship graphs |
 | MinHash | Document signature similarity |
+| RapidOCR and ONNX Runtime | Reading scans offline |
+| OpenCV | Simulating scans for the stress test |
+| CatBoost | Learned second opinion, explained with SHAP values |
+| FastAPI | HTTP API |
 | pytest | Automated testing |
 | Ruff | Code quality and linting |
 | Docker | Containerized execution |
@@ -398,6 +426,21 @@ streamlit run app/streamlit_app.py
 
 Streamlit will provide a local URL in the terminal. Open it in your browser.
 
+### Require sign-in (optional)
+
+Adding the first account turns sign-in on. Scan the QR code with any authenticator app.
+
+```bash
+python -m doctrace.security.auth add asha --role reviewer
+```
+
+### Start the API (optional)
+
+```bash
+FRAUDLENS_API_KEY=choose-a-long-key uvicorn api.main:app
+curl -H "X-API-Key: choose-a-long-key" -F "file=@statement.pdf" http://127.0.0.1:8000/v1/check
+```
+
 ### Run the tests
 
 ```bash
@@ -420,6 +463,13 @@ python -m bench.generate --seed 7
 
 ```bash
 python -m bench.evaluate
+```
+
+### Attack it, and test the learned model
+
+```bash
+python -m bench.stress   # scans and forgeries built to beat the checks, about 10 minutes
+python -m bench.learn    # trains the second opinion, about 3 minutes
 ```
 
 ### Held-out evaluation workflow
@@ -445,13 +495,13 @@ Refer to `bench/config.toml` and the `bench/heldout_test/` directory for the cor
 Build the image:
 
 ```bash
-docker build -t doctrace-rings .
+docker build -t fraudlensdoc .
 ```
 
 Run the application:
 
 ```bash
-docker run --rm -p 8501:8501 doctrace-rings
+docker run --rm -p 8501:8501 fraudlensdoc
 ```
 
 Open:
@@ -496,7 +546,43 @@ Reported results:
 | --- | ---: | ---: |
 | Overlay/retyping | 20/20 | 20/20 |
 | Removal/retyping | 20/20 | 19/20 |
-| Careful editing with later balances corrected | 20/20 | 17/20 |
+| Careful editing with later balances corrected | 20/20 | 18/20 |
+
+### Stress test: attacks built to beat it
+
+We built these attacks ourselves, on fictional statements, to find what the tool misses. Scans and Account Aggregator (AA) replies are simulated.
+
+| Attack | Accused (review or hold) | Stopped (not 'Continue') | Caught by the AA comparison |
+|---|---|---|---|
+| Genuine, printed and scanned (should not be accused) | 0/60 | 60/60 | 0/60 |
+| White-box edit, then printed and scanned | 6/6 | 6/6 | 6/6 |
+| Retyped edit, then printed and scanned | 6/6 | 6/6 | 6/6 |
+| Careful edit (sums fixed), then printed and scanned | 0/8 | 8/8 | 8/8 |
+| Number painted onto a scan | 20/20 | 20/20 | 20/20 |
+| Number painted onto a scan, later balances fixed | 20/20 | 20/20 | 19/20 |
+| Rebuilt with the bank's exact software, invented references | 0/20 | 17/20 | - |
+| Perfect edit inside the file, sums fixed, every month raised | 0/15 | 0/15 | 15/15 |
+
+What this shows:
+
+- **A perfect edit beats every file check (0 of 15).** Only the bank's own record catches it. [docs/LIMITS.md](docs/LIMITS.md) explains why no file check ever could.
+- **No genuine scan was accused.** All 60 were sent for a better copy, because a scan can't prove its origin.
+- **A careful edit that is then printed and scanned is stopped but not proved** (0 of 8 accused, 8 of 8 stopped).
+- The scan reader got the date, amount and balance right on 3,533 of 3,546 rows (99.6%).
+
+The same people wrote the attacks and the checks, so real forgeries may do better than these.
+
+### Learned second opinion
+
+A CatBoost model was trained on 420 separate fictional files. Each forgery kit was judged by a model that had never seen it.
+
+| Measure | Rules | Learned model |
+| --- | ---: | ---: |
+| Forgeries from unseen kits flagged (10 kits) | 233/240 | 192/240 |
+| Genuine files flagged, as downloaded | 0/60 | 0/60 |
+| Genuine files flagged after a harmless program re-saved them | 49/60 | 0/60 |
+
+The rules catch more, so they decide and the model only advises. The last row showed our rules were too harsh on honest people: 26 of those 60 files used to reach manual review. Since then, evidence about the file's wrapper alone can lead at most to an Account Aggregator step-up, so all 49 get a request for a better copy and none is accused.
 
 ### Payslip evaluation
 
@@ -509,8 +595,9 @@ Reported results:
 
 | Metric | Reported result |
 | --- | ---: |
-| Median processing time | 0.18 seconds |
-| Slowest processing time | 0.39 seconds |
+| Median processing time, PDF | 0.17 seconds |
+| Slowest processing time, PDF | 0.37 seconds |
+| One scanned statement of 2 pages | about 4 to 5 seconds |
 
 These figures were reported for a particular laptop-based benchmark environment and should not be interpreted as universal processing performance.
 
@@ -539,6 +626,8 @@ The reported private evaluation included:
 - 2,753 genuine transaction rows.
 - 0 false balance breaks.
 
+Rerun on 17 December 2026 with version 0.2: the same counts. The new reference-date check fired on 3 of the 5 reconstructed statements, which were made before the check existed, and on 0 of the 10 genuine ones. One other new check (the same UPI reference with different amounts) wrongly flagged a genuine statement, so it was removed.
+
 This is a small preliminary evaluation and should not be treated as evidence of generalizable real-world detection accuracy.
 
 ### Evaluation limitations
@@ -563,23 +652,31 @@ doctrace-rings/
 ├── app/
 │   └── streamlit_app.py
 │
+├── api/
+│   └── main.py
+│
+├── docs/
+│   └── LIMITS.md
+│
 ├── src/
 │   └── doctrace/
 │       ├── parse/
 │       ├── checks/
 │       ├── provenance/
 │       ├── rings/
-│       └── score/
+│       ├── score/
+│       ├── security/
+│       └── aa.py
 │
 ├── bench/
 │   ├── generate.py
 │   ├── evaluate.py
+│   ├── stress.py
+│   ├── learn.py
 │   ├── config.toml
 │   └── heldout_test/
 │
 ├── tests/
-│
-├── config/
 │
 ├── requirements.txt
 ├── Dockerfile
@@ -615,13 +712,14 @@ Organizations deploying the system must independently assess their legal, securi
 
 FraudLensDoc is an experimental prototype. Its current limitations include:
 
-1. **PDF dependence:** The current workflow is designed around readable PDF documents. Scanned documents may not be supported by all analysis paths.
+1. **No file check can catch every forgery:** A perfect edit inside the file passes every file check. Only the bank's own record settles it. [docs/LIMITS.md](docs/LIMITS.md) explains why and shows the measurement.
+   - **Scans:** A scan can't prove its origin, so it never gets "Continue". Scan results come from simulated scans, not real scanners.
 2. **Reference coverage:** Bank provenance analysis depends on the availability and quality of local bank reference profiles.
 3. **Heuristic scoring:** The risk score is not a calibrated probability of fraud.
 4. **Graph interpretation:** Graph relationships can produce misleading connections, particularly when identifiers are missing, shared, or common.
 5. **Human verification:** Similarity and graph connections require investigation before conclusions are drawn.
 6. **Dataset size:** The real-document evaluation is small and cannot establish broad generalization.
-7. **External verification:** Account Aggregator integration is not currently implemented.
+7. **External verification:** The Account Aggregator comparison is tested with simulated replies only.
 8. **Production readiness:** The prototype requires further security, performance, and operational validation before production deployment.
 
 ---
@@ -635,12 +733,11 @@ Potential future development areas include:
 - Better handling of missing identifiers.
 - More robust PDF revision and editing analysis.
 - Expanded bank reference profiles.
-- Scanned-document and OCR support.
+- Checking banks' digital signatures on PDFs.
+- Testing on real scans and phone photos.
 - Larger independently labelled evaluation datasets.
 - Better false-positive analysis.
-- Secure document handling and audit trails.
-- External verification integrations.
-- More detailed reviewer explanations.
+- Live Account Aggregator data through a regulated partner.
 
 The roadmap is subject to evaluation results and implementation priorities.
 

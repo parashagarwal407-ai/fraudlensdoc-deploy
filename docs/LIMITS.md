@@ -1,0 +1,45 @@
+# What can't be done, why, and what we do instead
+
+Each limit below has its evidence, and the closest thing that works.
+
+## 1. No file check can catch every forgery
+
+**Why it's impossible.** A bank's software turns transactions into bytes. If a forger writes exactly the bytes that software would have written for *different* transactions, the forged file is a valid output of the bank's software. A genuine file with those transactions would be identical, so any check that flags the forgery must also flag that genuine file. Nothing inside the file can tell them apart.
+
+**Measured.** `python -m bench.stress` makes this attack: it rewrites amounts and every later balance inside the page's own drawing commands, keeping the font, order, metadata and protection. Our file checks catch none of them.
+
+**What we do instead.** Compare with the bank's own record received through the Account Aggregator (AA) network ([`src/doctrace/aa.py`](../src/doctrace/aa.py)). On the same files, with a simulated AA reply, it catches all of them and names each changed amount. Try it on the app's **Live challenge** page.
+
+A digital signature from the bank would also settle it, where a bank signs its PDFs. Checking signatures is not built yet.
+
+## 2. We can't fetch live bank data
+
+**Why.** Only regulated firms can receive AA data. [Sahamati](https://sahamati.org.in/financial-information-user-fiu), the AA industry body, says a Financial Information User must be registered with and regulated by RBI, SEBI, IRDAI or PFRDA. [RBI's circular of 26 October 2023](https://rbi.org.in/Scripts/NotificationUser.aspx?Id=12558) adds that regulated entities joining to use data must also join as providers if they hold such data. A student team is neither.
+
+**What we do instead.** The comparison is built and reads the transaction fields AA deposit data uses. The replies in the demo are simulated and labelled so. A regulated lender would plug in its own feed.
+
+## 3. We can't look up a UPI or NEFT payment
+
+**Why.** We found no public service that confirms a payment from its reference number; banks and payment apps answer only their own customers.
+
+**What we do instead.** Read the date inside the reference. A 22-character UTR has the form `XXXXRCYYYYMMDD########`, with the date in the middle ([PhonePe](https://business.phonepe.com/articles/utr-number-meaning-what-every-merchant-needs-to-know)). An older-style UPI reference starts with the last digit of the year and the day of the year ([HDFC Bank](https://www.hdfc.bank.in/blogs/payzapp/what-is-rrn-number-in-upi-transactions)).
+
+**The catch.** NPCI allowed plain running numbers for the busiest apps and told banks to stop checking the date part by 31 May 2024 ([summary of circular OC 107A](https://lexplosion.in/npci-revises-retrieval-reference-number-in-upi-to-avoid-duplicates-psps-and-banks-to-implement-revised-rrn-and-remove-validation-of-yddd-by-31st-may-2024/)). So one UPI reference without a date means nothing. We only react when, out of 40 or more, almost none has one. This check will weaken as more apps switch.
+
+On our own 10 genuine statements, all 166 long NEFT references contained their own date, and so did 1,344 of 2,283 UPI references.
+
+## 4. A scan can't prove where it came from
+
+**Why.** Printing and scanning keeps the picture and discards the fonts, writing order, software name and earlier versions.
+
+**What we do instead.** OCR reads the table and rechecks every sum. A number pasted on afterwards lacks the paper's grain. Even a clean scan is never given "Continue"; we ask for the bank's original or an AA copy.
+
+## 5. We can't claim real-world accuracy for rings or machine learning
+
+**Why.** We found no public data set of Indian loan applications labelled with real fraud rings, and lenders can't publish theirs. Our ring results come from a simulated stream and our model's training data is fictional.
+
+**What we do instead.** Every number names its data set. The learned model is tested on forgery kits it never saw, and the result is why it only advises: the rules caught more unseen kits than it did.
+
+## 6. Fewer false accusations means some forgeries only get a question
+
+Removing a password, or forwarding a file through another program, changes the file's wrapper just as an editor does. If only the wrapper differs, the strongest outcome is now "ask for an AA copy". A forger who changes content and leaves only wrapper traces gets that same question, not an accusation.
