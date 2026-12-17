@@ -1,0 +1,111 @@
+"""Reviewer app and downloads: what the screen shows is what the files say, and a document can't
+turn a download into a formula or inject markup into the page."""
+
+from __future__ import annotations
+
+import csv
+import random
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from bench.banks import BANKS, render_statement
+from bench.people import make_account, make_person
+from doctrace.casenote import case_note
+from doctrace.export import (
+    csv_safe,
+    markdown_safe,
+    statement_for,
+    summary_row,
+    to_csv_bytes,
+)
+from doctrace.pipeline import analyze
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "bench" / "out"
+
+
+def test_csv_cells_that_start_like_formulas_become_text():
+    for bad in ("=HYPERLINK(\"http://x\",\"y\")", "+1+1", "-2+3", "@SUM(1)", "\tx", "\rx"):
+        assert csv_safe(bad) == "'" + bad
+    for fine in ("Kaveri National Bank", "-", "", "A0001", 3, None, 0.5):
+        assert csv_safe(fine) == fine
+    df = pd.DataFrame([{"File": "=cmd.pdf", "Risk": 0.5, "Employer": "-"}])
+    raw = to_csv_bytes(df)
+    assert raw.startswith(b"\xef\xbb\xbf")  # Excel reads it as UTF-8
+    rows = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
+    assert rows[1] == ["'=cmd.pdf", "0.5", "-"]
+
+
+def test_text_from_a_document_is_shown_as_plain_words():
+    out = markdown_safe("amount '<a href=\"x\">1,000</a>' *bold* $5 and $6 `x` _y_ ~z~")
+    assert "<a" not in out and "&lt;a" in out
+    for ch in "*$`_~":
+        assert ch not in out.replace("\\" + ch, "")
+    assert markdown_safe("Page 2, line 8: the balance ₹1,55,898.00 isn't right.") == (
+        "Page 2, line 8: the balance ₹1,55,898.00 isn't right.")
+
+
+def test_unreadable_file_has_no_risk_figure():
+    rep = analyze(b"%PDF-1.4\nnot a pdf", None, name="broken.pdf")
+    row = summary_row(rep)
+    assert row["Suggested action"] == "Can't be opened"
+    assert row["Risk"] is None  # 0.00 would look like a clean result
+
+
+def test_payslip_is_matched_to_the_statement_that_received_its_pay(docs, tmp_path):
+    rng = random.Random(99)  # another person's statement, uploaded first
+    bank = BANKS["knb"]
+    acct = make_account(rng, bank, make_person(rng, "X9"), date(2026, 7, 1))
+    render_statement(bank, acct, tmp_path / "other.pdf", acct.end)
+    other = analyze(tmp_path / "other.pdf", None)
+    own = analyze(docs["genuine"], None)
+    ps = analyze(docs["payslip"], None, name="payslip.pdf")
+    assert ps.kind == "payslip" and other.statement and own.statement
+    net = ps.payslip.values["net"]
+    assert not any(t.credit is not None and abs(t.credit - net) <= 1 for t in other.statement.txns)
+    assert statement_for(ps, [other, own]) is own
+    assert statement_for(ps, [own, other]) is own
+    # no statement received it (an inflated net pay): the first one, so the mismatch is reported
+    inflated = analyze(docs["payslip_net_only"], None, name="p.pdf")
+    assert statement_for(inflated, [other, own]) is other
+    assert statement_for(ps, []) is None
+
+
+def test_case_note_carries_the_ring_finding_shown_on_screen(docs):
+    rep = analyze(docs["quickedit"], docs["model"], name="edited.pdf")
+    plain = case_note(rep, "Kaveri National Bank")
+    assert "Linked applications" not in plain
+    ring = "Linked directly to 2 earlier application(s). Together they form a group of 3."
+    note = case_note(rep, "Kaveri National Bank", ring)
+    assert "## Linked applications" in note and ring in note
+
+
+needs_demo = pytest.mark.skipif(not (OUT / "manifest.csv").exists(),
+                                reason="run python -m bench.generate --seed 7 first")
+
+
+def _samples_page() -> AppTest:
+    """The Sample documents page on its own (st.navigation can't be driven by AppTest)."""
+    src = (ROOT / "app" / "streamlit_app.py").read_text()
+    head = src.split("\nif sign_in():")[0]
+    head = head.replace("Path(__file__).resolve().parents[1]", f"Path({str(ROOT)!r})")
+    return AppTest.from_string(head + "\npage_samples()\n", default_timeout=90)
+
+
+@needs_demo
+def test_sample_page_opens_on_the_page_with_the_evidence():
+    at = _samples_page().run()
+    assert not at.exception
+    label = "Edited: white box over an amount, new amount typed on top"
+    at.selectbox[0].select(label).run()
+    assert not at.exception
+    row = next(r for r in csv.DictReader(open(OUT / "manifest.csv"))
+               if r["set"] == "edited" and r["split"] == "test" and r["kind"] == "overlay"
+               and r["bank"] == "knb")
+    page = next(s for s in at.selectbox if s.label == "Page")
+    # an earlier sample's page choice must not carry over to this one
+    assert page.value == int(row["page"]) and page.value != 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import random
+import unicodedata
 
 import pymupdf
 import pytest
@@ -16,6 +17,7 @@ from doctrace.parse.pdf import parse_pdf
 from doctrace.pipeline import analyze
 from doctrace.provenance.fingerprint import ProvenanceModel
 from doctrace.rings import batch
+from doctrace.rings.dna import dna_tokens
 from doctrace.rings.graph import Application, build_graph, score_clusters
 from doctrace.router import RING_HOLD
 
@@ -60,18 +62,22 @@ def test_without_any_details_the_kit_still_links(made):
 
 
 def test_honest_agent_using_one_program_is_not_a_ring(docs, tmp_path):
-    apps = []
-    for i in range(5):
+    """Eight honest files that one agent passed through the same program (README, layer 3)."""
+    now, before = [], []
+    for i in range(8):
         path = tmp_path / f"{i}.pdf"
         with pymupdf.open(docs["genuine"]) as doc:
             meta = {k: v for k, v in doc.metadata.items() if k not in ("format", "encryption")}
             doc.set_metadata({**meta, "producer": "HandyPDF Compress 3.1"})
-            doc.save(path, garbage=3, deflate=True)
+            doc.save(path, garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_NONE)
         rep = analyze(path, docs["model"])
         assert rep.score.wrapper_only and not rep.dna
-        apps.append(Application(f"H{i}", "DSA-1", f"Employer {i}", f"D{i}", rep.risk, rep.dna,
-                                rep.score.wrapper_only))
-    assert score_clusters(build_graph(apps)) == []
+        who = (f"H{i}", "DSA-1", f"Employer {i}", f"D{i}", rep.risk)
+        now.append(Application(*who, rep.dna, rep.score.wrapper_only))
+        before.append(Application(*who, dna_tokens(rep.parsed, rep.findings)))  # the old rule
+    assert score_clusters(build_graph(now)) == []
+    (old,) = score_clusters(build_graph(before))
+    assert old.size == 8 and old.score == 0.55 >= RING_HOLD
 
 
 def test_blank_details_never_link():
@@ -119,3 +125,48 @@ def test_one_application_with_two_files_uses_the_riskier(made):
     rows = [batch.Details("a", "APP"), batch.Details("b", "APP", "DSA-1")]
     (app,) = batch.applications(rows, [good, bad])
     assert app.risk == bad.risk and app.dna == bad.dna and app.dsa == "DSA-1"
+
+
+def test_csv_with_semicolons_tabs_or_a_title_row():
+    rows = [["file", "application", "agent", "employer", "device"],
+            ["a.pdf", "A1", "DSA 7", "Om Textiles", "D1"]]
+    semicolons = "\n".join(";".join(r) for r in rows)
+    tabs = "\n".join("\t".join(r) for r in rows)
+    excel_text = tabs.encode("utf-16")  # Excel's "Unicode Text" export
+    titled = "Batch of 1 file\n\n" + "\n".join(",".join(r) for r in rows)
+    for data in (semicolons.encode(), tabs.encode(), excel_text, titled.encode()):
+        d = batch.read_csv(data)["a.pdf"]
+        assert (d.application, d.agent, d.employer, d.device) == (
+            "A1", "DSA 7", "Om Textiles", "D1")
+    assert batch.read_csv(b"File,Agent Name\na.pdf,DSA 1\n")["a.pdf"].agent == "DSA 1"
+
+
+def test_placeholder_words_are_blank_whatever_the_punctuation():
+    for word in ("N/A", "N.A.", "n.a", "NA.", "--", "\u2014", "Not Applicable", "TBD", "?", "nil"):
+        assert batch._clean(word) == "", word
+    assert batch._clean("Nandi Agro\x00 Works") == "Nandi Agro Works"
+
+
+def test_file_names_match_however_the_accent_was_typed():
+    name = "R\u00e9sum\u00e9-\u0928\u092e\u0938\u094d\u0924\u0947.pdf"
+    sheet = batch.read_csv(("file,agent\n" + unicodedata.normalize("NFD", name)
+                            + ",DSA 1\n").encode())
+    (row,) = batch.starting_details([unicodedata.normalize("NFC", name)], sheet)
+    assert row.agent == "DSA 1"
+
+
+def test_a_file_without_a_csv_row_never_joins_someone_elses_application():
+    sheet = batch.read_csv(b"file,application\nx.pdf,y\n")
+    rows = batch.starting_details(["x.pdf", "y.pdf", "y.png"], sheet)
+    ids = [r.application for r in rows]
+    assert ids[0] == "y" and len(set(ids)) == 3
+    again = batch.starting_details(["a.pdf", "a (2).pdf", "a.png"], {})
+    assert len({r.application for r in again}) == 3
+
+
+def test_earlier_id_that_is_already_taken_gets_a_fresh_name():
+    new = [Application("A1", "DSA-1", "", "D1", 0.0)]
+    earlier = [Application("A1", "DSA-2", "", "D1", 0.0),
+               Application("A1 (earlier)", "DSA-3", "", "D1", 0.0)]
+    (group,), everyone = batch.find_rings(new, earlier, True)
+    assert len(group.members) == 3 and len({a.app_id for a in everyone}) == 3

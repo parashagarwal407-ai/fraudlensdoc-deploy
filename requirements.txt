@@ -18,5 +18,6 @@ python-multipart==0.0.34
 qrcode==8.3.1
 # development
 httpx==0.29.0
+pikepdf==10.18.4
 pytest==9.2.0
 ruff==0.17.6

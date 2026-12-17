@@ -45,3 +45,42 @@ def test_new_upload_joins_the_ring_that_shares_its_kit():
     assert any("kit:tool:FastFix Editor" in v for _, vals in links for v in vals)
     alone, no_links = place(Application("N2", "DSA-5", "Somewhere", "D-n2", 0.0), ring + others)
     assert alone is None and no_links == []
+
+
+def test_group_numbers_do_not_depend_on_input_order():
+    import random
+
+    apps = [Application(f"{ring}{i}", f"DSA-{ring}", f"Fake {ring} Traders", f"D{ring}{i % 2}",
+                        0.9, {f"tool:Editor {ring}", f"font:Font {ring}", "method:hidden_text"})
+            for ring in "XYZ" for i in range(5)]  # three rings with the same score
+    seen = set()
+    for seed in range(8):
+        shuffled = apps[:]
+        random.Random(seed).shuffle(shuffled)
+        seen.add(tuple((c.cid, tuple(c.members)) for c in score_clusters(build_graph(shuffled))))
+    assert len(seen) == 1
+
+
+def test_placeholders_and_spelling_in_details():
+    # "N.A." and "--" mean "nothing given": four people who typed them are not one group
+    blank = [Application(f"A{i}", "N.A.", "--", "N.A.", 0.9) for i in range(4)]
+    assert score_clusters(build_graph(blank)) == []
+    # case, spaces, punctuation and an invisible character don't hide a shared employer
+    names = ["Om Textiles", "om  textiles.", "OM-TEXTILES", "Om‍ Textiles"]
+    apps = [Application(f"B{i}", "", n, f"D{i}", 0.0) for i, n in enumerate(names)]
+    (group,) = score_clusters(build_graph(apps))
+    assert group.size == 4 and group.shared["employer"] == ["Om Textiles"]
+    # a device must match exactly, apart from case
+    ids = [Application("C0", "", "", "DEV-01", 0.0), Application("C1", "", "", "DEV 01", 0.0)]
+    assert score_clusters(build_graph(ids)) == []
+    ids[1].device = "dev-01"
+    assert len(score_clusters(build_graph(ids))) == 1
+
+
+def test_one_agent_spelled_two_ways_still_counts_once():
+    kit = {"tool:FastFix Editor", "font:Helvetica-Oblique"}
+    spellings = ["DSA-9", "dsa 9", "Dsa9"]
+    apps = [Application(f"R{i}", spellings[i % 3], "Fake Traders", f"D{i}", 0.9, kit)
+            for i in range(6)]
+    (group,) = score_clusters(build_graph(apps))
+    assert group.parts["one_agent"] == 1.0
