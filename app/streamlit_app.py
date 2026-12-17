@@ -33,6 +33,7 @@ from doctrace.parse.pdf import parse_pdf  # noqa: E402
 from doctrace.parse.statement import parse_statement  # noqa: E402
 from doctrace.pipeline import Report, analyze  # noqa: E402
 from doctrace.provenance.fingerprint import ProvenanceModel  # noqa: E402
+from doctrace.rings import batch  # noqa: E402
 from doctrace.rings.graph import (  # noqa: E402
     Application,
     build_graph,
@@ -59,6 +60,7 @@ ICONS = {"continue": "🟢", "aa_step_up": "🟠", "manual_review": "🔴", "hol
 COLOURS = {"continue": "#2e7d32", "aa_step_up": "#b26a00", "manual_review": "#c62828",
            "hold": "#6a1b9a"}
 RISK_BAR = st.column_config.ProgressColumn(min_value=0.0, max_value=1.0, format="%.2f")
+MAX_BATCH = 100  # documents per batch on the Rings page
 ORDER = {"hold": 0, "manual_review": 1, "aa_step_up": 2, "continue": 3}
 SAMPLES = {
     "Genuine statement (Kaveri National Bank)": ("genuine", None),
@@ -108,7 +110,8 @@ def stream_apps() -> list[Application]:
     """The simulated stream of earlier applications, with each document's risk and DNA."""
     stream, analysis = load_stream()
     return [Application(a["app_id"], a["dsa"], a["employer"], a["device"],
-                        analysis[a["doc"]]["risk"], set(analysis[a["doc"]]["dna"]))
+                        analysis[a["doc"]]["risk"], set(analysis[a["doc"]]["dna"]),
+                        analysis[a["doc"]].get("wrapper_only", False))
             for a in stream]
 
 
@@ -309,7 +312,7 @@ def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> 
     device = c3.text_input("Device ID", d.get("device", ""), key=f"dev_{key}")
     new = Application("THIS-UPLOAD", dsa.strip() or "(new agent)",
                       employer.strip() or "(new employer)", device.strip() or "(new device)",
-                      rep.risk, set(rep.dna))
+                      rep.risk, set(rep.dna), rep.score.wrapper_only)
     group, links = place(new, apps)
     if not links:
         st.success("No links to earlier applications: no shared forgery kit, device or "
@@ -516,6 +519,168 @@ def page_samples() -> None:
 
 def page_rings() -> None:
     st.header("Rings")
+    mine, simulated = st.tabs(["Upload a batch", "Simulated stream"])
+    with mine:
+        batch_rings()
+    with simulated:
+        stream_rings()
+
+
+@st.cache_resource(show_spinner="Making the fictional batch…")
+def sample_batch() -> tuple[list[tuple[str, bytes]], bytes, dict[str, str]]:
+    """The ready-made batch: its files, the same files zipped, and the answer key."""
+    from bench import batch as maker
+
+    if not (maker.DIR / "answers.csv").exists():
+        maker.build()
+    answers = {r["application"]: maker.STORIES[r["story"]]
+               for r in csv.DictReader(open(maker.DIR / "answers.csv"))}
+    return [(f.name, f.read_bytes()) for f in maker.files()], maker.as_zip(), answers
+
+
+def batch_rings() -> None:
+    """Find rings among the reviewer's own files."""
+    st.markdown("Upload several applications together to see which of them are connected. Add a "
+                "CSV with the columns `file`, `application`, `agent`, `employer` and `device`, or "
+                "type those details in the table below. Files are checked in memory and never "
+                "saved. On a shared demo, use fictional documents only.")
+    files, zipped, answers = sample_batch()
+    c1, c2 = st.columns([1, 1], vertical_alignment="center")
+    use_sample = c1.toggle("Use the ready-made batch of 14 fictional applications")
+    c2.download_button("Download that batch (ZIP)", zipped, "fraudlens-batch.zip",
+                       "application/zip")
+    if not use_sample:
+        ups = st.file_uploader("Statements, payslips and one CSV",
+                               type=["pdf", "jpg", "jpeg", "png", "csv"],
+                               accept_multiple_files=True, key="batch")
+        files = [(u.name, u.getvalue()) for u in ups]
+    sheets = [f for f in files if f[0].lower().endswith(".csv")]
+    docs = [f for f in files if f not in sheets]
+    if not docs:
+        st.info("No documents yet. Upload at least two, or switch on the ready-made batch.")
+        return
+    if len(docs) > MAX_BATCH:
+        st.error(f"That's {len(docs)} documents. This page takes up to {MAX_BATCH} at a time.")
+        return
+    known: dict[str, batch.Details] = {}
+    for name, data in sheets:
+        try:
+            known |= batch.read_csv(data)
+        except (ValueError, csv.Error) as e:
+            st.error(f"{name} couldn't be used. {e}")
+    missing = sorted(d.file for k, d in known.items()
+                     if k not in {batch.file_key(n) for n, _ in docs})
+    if missing:
+        st.warning(f"The CSV lists {len(missing)} file(s) that weren't uploaded: "
+                   f"{', '.join(missing[:5])}{'…' if len(missing) > 5 else ''}")
+
+    pw = "" if use_sample else st.text_input(
+        "Password, if the PDFs are locked", type="password", key="batch_pw",
+        help="Separate several with commas.")
+    passwords = tuple(p.strip() for p in pw.split(",") if p.strip())
+    cache = st.session_state.setdefault("batch_reports", {})
+    fresh: dict = {}
+
+    def check(name: str, data: bytes, pair: Report | None = None) -> Report:
+        key = (hashlib.sha1(data).hexdigest(), name, passwords, pair.name if pair else "")
+        if key not in cache:
+            cache[key] = analyze(data, load_model(), passwords=list(passwords), name=name,
+                                 statement=pair.statement if pair else None)
+        fresh[key] = cache[key]
+        return cache[key]
+
+    bar = st.progress(0.0, "Checking the documents…")
+    reports = []
+    for i, (name, data) in enumerate(docs, 1):
+        reports.append(check(name, data))
+        bar.progress(i / len(docs), f"Checked {i} of {len(docs)} documents")
+    bar.empty()
+
+    start = batch.starting_details([n for n, _ in docs], known)
+    with st.expander("Application details (you can edit these)", expanded=not known):
+        # a new set of files or a new CSV starts a new table
+        table_key = hashlib.sha1(repr(start).encode()).hexdigest()[:12]
+        edited = st.data_editor(
+            pd.DataFrame([vars(d) for d in start]), hide_index=True, width="stretch",
+            key=f"details_{table_key}", disabled=["file"],
+            column_config={"file": "File", "application": "Application", "agent": "Loan agent",
+                           "employer": "Employer", "device": "Device ID"})
+        st.caption("Files with the same application ID are treated as one application. Leave "
+                   "unknown details blank: blanks never link anyone.")
+    details = [batch.Details(**{k: "" if pd.isna(v) else str(v) for k, v in r.items()})
+               for r in edited.to_dict("records")]
+    # a payslip is checked against the statement in the same application
+    statements = {d.application: r for d, r in zip(details, reports, strict=True)
+                  if r.kind == "statement" and r.statement}
+    reports = [check(n, data, statements[d.application])
+               if r.kind == "payslip" and d.application in statements else r
+               for (n, data), d, r in zip(docs, details, reports, strict=True)]
+    st.session_state["batch_reports"] = fresh  # forget files that were removed
+
+    unread = [f"{r.name} ({STATUS_LABELS[status(r)].lower()})" for r in reports
+              if status(r) in ("locked", "unreadable", "no_text")]
+    if unread:
+        st.warning("Not checked: " + ", ".join(unread) + ". They can still be linked by the "
+                   "details in the table.")
+
+    earlier = stream_apps() if (OUT / "stream.csv").exists() else []
+    link = bool(earlier) and st.toggle(
+        f"Also look for links to the {len(earlier)} earlier applications (simulated)")
+    apps = batch.applications(details, reports, earlier)
+    groups, everyone = batch.find_rings(apps, earlier, link)
+    rings = [c for c in groups if c.score >= RING_HOLD]
+    mine = {a.app_id for a in apps}
+    in_ring = {m: c for c in rings for m in c.members if m in mine}
+    alone = sum(route(a.risk) == "continue" for a in apps if a.app_id in in_ring)
+
+    st.subheader("Result")
+    if rings:
+        found = "1 suspected ring" if len(rings) == 1 else f"{len(rings)} suspected rings"
+        others = sum(m not in mine for c in rings for m in c.members)
+        st.error(f"**{found}**, with {len(in_ring)} of your {len(apps)} applications."
+                 + (f" {alone} of them looked clean when checked alone." if alone else "")
+                 + (f" It also reaches {others} earlier applications." if others else ""))
+    elif len(apps) < 2:
+        st.info("One application can't form a ring. Add more, or compare with the earlier ones.")
+    else:
+        st.success(f"No ring found among your {len(apps)} applications."
+                   + (" Some are connected, but not strongly enough to act on." if groups else ""))
+    unchecked = {d.application for d, r in zip(details, reports, strict=True)
+                 if status(r) in ("locked", "unreadable", "no_text")}
+    rows = []
+    for a in apps:
+        c = in_ring.get(a.app_id)
+        own, final = route(a.risk), route(a.risk, c.score if c else None)
+        rows.append({"Application": a.app_id, "Document risk": max(a.risk, 0.0),
+                     "Checked alone": ("⚪ Not checked" if a.app_id in unchecked
+                                       else f"{ICONS[own]} {LABELS[own]}"),
+                     "Suggested action": ("⚪ Not checked" if a.app_id in unchecked and not c
+                                          else f"{ICONS[final]} {LABELS[final]}"),
+                     "Ring": f"Group {c.cid}" if c else "",
+                     **({"Answer key": answers.get(a.app_id, "")} if use_sample else {}),
+                     "Loan agent": a.dsa, "Employer": a.employer, "Device ID": a.device})
+    df = pd.DataFrame(sorted(rows, key=lambda r: (r["Ring"] == "", -r["Document risk"])))
+    st.dataframe(df, hide_index=True, width="stretch", height=min(560, 38 + 35 * len(df)),
+                 column_config={"Document risk": RISK_BAR})
+    st.download_button("Download results (CSV)", df.to_csv(index=False).encode(),
+                       "batch-results.csv", "text/csv")
+    if not groups:
+        return
+    st.subheader("The network")
+    pick = st.selectbox("Show group", range(len(groups)), key="batch_group",
+                        format_func=lambda i: f"Group {groups[i].cid}: {groups[i].size} "
+                        f"applications, ring score {groups[i].score:.2f}"
+                        + (" (suspected ring)" if groups[i].score >= RING_HOLD else ""))
+    c = groups[pick]
+    if c.score >= RING_HOLD:
+        st.markdown(explain(c))
+    else:
+        st.markdown(f"{explain(c)} The score is below the {RING_HOLD} line, so this link alone "
+                    "doesn't change anyone's suggested action.")
+    st.plotly_chart(group_figure(c, everyone), width="stretch", key="fig_batch")
+
+
+def stream_rings() -> None:
     if not demo_ready():
         return
     apps = stream_apps()
@@ -547,13 +712,12 @@ def group_figure(c, apps: list[Application]) -> go.Figure:
     for m in c.members:
         a = by_id[m]
         h.add_node(m, kind="app", action=route(a.risk))
-        h.add_edge(m, f"Agent {a.dsa}")
-        h.add_edge(m, f"Device {a.device[-4:]}")
-        h.add_edge(m, f"Employer {a.employer}")
-        for t in a.dna:
-            if t.startswith("tool:"):
-                h.add_edge(m, f"Kit {t[5:]}")
-    # keep entity nodes that connect at least two applications (or the only agent)
+        shared = [("Agent", a.dsa), ("Device", a.device), ("Employer", a.employer),
+                  *(("Kit", t[5:]) for t in a.dna if t.startswith("tool:"))]
+        for kind, value in shared:
+            if value:  # a blank detail is unknown, not shared
+                h.add_edge(m, f"{kind} {value}")
+    # keep only what connects at least two applications
     for n in [n for n in h if h.nodes[n].get("kind") != "app"]:
         if h.degree(n) < 2:
             h.remove_node(n)
@@ -577,8 +741,11 @@ def group_figure(c, apps: list[Application]) -> go.Figure:
         text=ents, textposition="top center", marker={"size": 12, "symbol": "diamond",
                                                        "color": "#455a64"},
         hoverinfo="text", name="Shared agent / device / employer / kit"))
+    xs, ys = [p[0] for p in pos.values()], [p[1] for p in pos.values()]
+    px, py = 0.15 * (max(xs) - min(xs) or 1), 0.1 * (max(ys) - min(ys) or 1)  # room for labels
     fig.update_layout(height=520, showlegend=True, margin={"l": 0, "r": 0, "t": 10, "b": 0},
-                      xaxis={"visible": False}, yaxis={"visible": False},
+                      xaxis={"visible": False, "range": [min(xs) - px, max(xs) + px]},
+                      yaxis={"visible": False, "range": [min(ys) - py, max(ys) + py]},
                       plot_bgcolor="white", legend={"orientation": "h"})
     return fig
 
