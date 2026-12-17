@@ -119,6 +119,8 @@ The graph can help identify:
 
 A relationship is a lead for human review, not proof of fraudulent coordination.
 
+A file that was only re-saved by another program carries no Forgery DNA. Before this rule, eight honest fictional files that one agent had passed through the same program scored 0.55 as a group, above the 0.5 hold line. They are now not linked at all, and the simulated ring results below did not change.
+
 ---
 
 ## Key Features
@@ -170,6 +172,7 @@ A relationship is a lead for human review, not proof of fraudulent coordination.
 - Risk assessment.
 - Evidence inspection.
 - Application relationship visualization.
+- **Batch upload for rings:** upload up to 100 applications, with an optional CSV of their agents, employers and devices, and see which are connected. A ready-made fictional batch is included.
 - **Live challenge:** take a genuine fictional statement, edit it any way you like, and see what is caught.
 - Case notes in which every piece of evidence cites its finding.
 - Sign-in with a password and an authenticator code.
@@ -468,6 +471,7 @@ python -m bench.evaluate
 ### Attack it, and test the learned model
 
 ```bash
+python -m bench.batch    # 14 fictional applications to upload on the Rings page, a few seconds
 python -m bench.stress   # scans and forgeries built to beat the checks, about 10 minutes
 python -m bench.learn    # trains the second opinion, about 3 minutes
 ```
