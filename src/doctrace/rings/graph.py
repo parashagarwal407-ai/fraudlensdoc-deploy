@@ -19,6 +19,7 @@ Blank agents, employers and devices are unknown, not shared, so they never link 
 
 from __future__ import annotations
 
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -31,6 +32,30 @@ KIT_SIMILARITY = 0.6
 SMALL_EMPLOYER = 8
 WARNING = 0.25  # a document whose suggested action is more than "continue"
 SPECIFIC = ("tool:", "font:", "retyped:", "page:", "creator:")
+# Words people type for "nothing here", once spaces and punctuation are ignored ("N.A." is "na").
+BLANK = {"", "na", "none", "nil", "null", "nan", "unknown", "notgiven", "notapplicable",
+         "notavailable", "notprovided", "tbd"}
+
+
+def match_key(kind: str, text: str) -> str:
+    """What two spellings of a detail must share to count as the same.
+
+    Agents and employers match despite case, spaces, punctuation and look-alike letters
+    ('DSA 7', 'dsa-7'). Device and application IDs must match exactly, apart from case
+    and invisible characters. A detail with no letters or digits left matches nothing: "".
+    """
+    text = unicodedata.normalize("NFKC", text).casefold()
+    text = "".join(ch for ch in text if unicodedata.category(ch)[0] != "C")
+    if kind in ("agent", "employer"):
+        text = "".join(ch for ch in text if unicodedata.category(ch)[0] not in "PSZ")
+    return " ".join(text.split())
+
+
+def is_blank(text: str) -> bool:
+    """True for empty text and for placeholders such as 'N/A', 'N.A.' or '--'."""
+    plain = "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold()
+                    if unicodedata.category(ch)[0] not in "PSZC")
+    return plain in BLANK
 
 
 @dataclass
@@ -82,7 +107,9 @@ def build_graph(apps: list[Application], seen_employers: dict[str, int] | None =
                 ) -> nx.Graph:
     """`seen_employers` counts earlier applications per employer, so that a large employer
     isn't taken for a little-known one just because the batch is small."""
-    seen = seen_employers or {}
+    seen: Counter[str] = Counter()
+    for employer, n in (seen_employers or {}).items():
+        seen[match_key("employer", employer)] += n
     g = nx.Graph()
     for a in apps:
         g.add_node(a.app_id, dsa=a.dsa, employer=a.employer, device=a.device, risk=a.risk,
@@ -95,20 +122,25 @@ def build_graph(apps: list[Application], seen_employers: dict[str, int] | None =
         else:
             g.add_edge(a, b, kinds={kind}, values={f"{kind}:{value}"})
 
+    # applications that share a detail, keyed so that spelling differences don't hide a link;
+    # each key keeps the first spelling seen, for display
     by_device: dict[str, list[str]] = {}
     by_employer: dict[str, list[str]] = {}
+    spelling: dict[tuple[str, str], str] = {}
     for a in apps:
-        if a.device:
-            by_device.setdefault(a.device, []).append(a.app_id)
-        if a.employer:
-            by_employer.setdefault(a.employer, []).append(a.app_id)
-    for device, ids in by_device.items():
+        for kind, value, groups in (("device", a.device, by_device),
+                                    ("employer", a.employer, by_employer)):
+            key = match_key(kind, value)
+            if key and not is_blank(value):
+                groups.setdefault(key, []).append(a.app_id)
+                spelling.setdefault((kind, key), value)
+    for key, ids in by_device.items():
         for x, y in combinations(ids, 2):
-            link(x, y, "device", device)
-    for employer, ids in by_employer.items():
-        if len(ids) >= 2 and len(ids) + seen.get(employer, 0) <= SMALL_EMPLOYER:
+            link(x, y, "device", spelling[("device", key)])
+    for key, ids in by_employer.items():
+        if len(ids) >= 2 and len(ids) + seen[key] <= SMALL_EMPLOYER:
             for x, y in combinations(ids, 2):
-                link(x, y, "employer", employer)
+                link(x, y, "employer", spelling[("employer", key)])
 
     sigs = {a.app_id: minhash(a.dna) for a in apps}
     marked = [a for a in apps if any(t.startswith(SPECIFIC) for t in a.dna)]
@@ -136,8 +168,16 @@ def score_clusters(g: nx.Graph) -> list[Cluster]:
         warnings = sum(g.nodes[m]["warning"] for m in members)
         kinds = set().union(*(d["kinds"] for _, _, d in sub.edges(data=True)))
         values = set().union(*(d["values"] for _, _, d in sub.edges(data=True)))
-        dsas = Counter(g.nodes[m]["dsa"] for m in members if g.nodes[m]["dsa"])
-        top_dsa, top_n = dsas.most_common(1)[0] if dsas else ("", 0)
+        names: dict[str, str] = {}  # agent spellings that match count as one agent
+        dsas: Counter[str] = Counter()
+        for m in members:
+            dsa = g.nodes[m]["dsa"]
+            key = match_key("agent", dsa)
+            if key and not is_blank(dsa):
+                names.setdefault(key, dsa)
+                dsas[key] += 1
+        top_key, top_n = dsas.most_common(1)[0] if dsas else ("", 0)
+        top_dsa = names.get(top_key, "")
         parts = {
             "shared_kit": 1.0 if "kit" in kinds else 0.0,
             "shared_device": 1.0 if "device" in kinds else 0.0,
@@ -155,7 +195,8 @@ def score_clusters(g: nx.Graph) -> list[Cluster]:
         if top_dsa:
             shared["agent"] = [f"{top_dsa} ({top_n} of {len(members)})"]
         clusters.append(Cluster(i, members, round(score, 3), parts, shared))
-    clusters.sort(key=lambda c: (-c.score, -c.size))
+    # equal scores are ordered by member names, so group numbers don't depend on input order
+    clusters.sort(key=lambda c: (-c.score, -c.size, c.members))
     for rank, c in enumerate(clusters):
         c.cid = rank + 1
     return clusters
