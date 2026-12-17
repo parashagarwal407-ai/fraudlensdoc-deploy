@@ -7,8 +7,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from doctrace.checks import balance, formats, payslip, structure
+from doctrace.checks import balance, formats, income, payslip, scan, structure, timestamps
 from doctrace.finding import Finding
+from doctrace.parse import ocr
 from doctrace.parse.payslip import Payslip, is_payslip, parse_payslip
 from doctrace.parse.pdf import ParsedDoc, parse_pdf
 from doctrace.parse.statement import Statement, parse_statement
@@ -33,6 +34,9 @@ class Report:
     action: Action = "continue"
     dna: set[str] = field(default_factory=set)
     seconds: float = 0.0
+    # after an AA comparison: "matches", "differs", "partly read" or "other account"
+    bank_check: str = ""
+    rows_reread: int = 0  # scanned rows whose numbers were read again before judging them
 
     @property
     def risk(self) -> float:
@@ -41,7 +45,8 @@ class Report:
 
 def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
             passwords: tuple[str, ...] | list[str] = (), statement: Statement | None = None,
-            name: str = "", use_provenance: bool = True, bank: str | None = None) -> Report:
+            name: str = "", use_provenance: bool = True, bank: str | None = None,
+            use_ocr: bool = True) -> Report:
     """Run every check that applies.
 
     `statement` lets a payslip be matched to a statement. `bank` is the bank the applicant
@@ -55,9 +60,9 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
                else "The file can't be opened as a PDF. Damaged files need a manual review.")
         rep.findings = [Finding("integrity.unreadable", "integrity", 0.5 if not
                                 pd.needs_password else 0.0, msg)]
-    elif not pd.has_text:
+    elif not pd.has_text and not (use_ocr and ocr.read_scan(pd)):
         rep.findings = [Finding("integrity.no_text", "integrity", 0.0,
-                                "No text layer (scanned image?). Text checks were skipped.")]
+                                "No text could be read (a poor scan?). Text checks were skipped.")]
         log.info("%s: no text layer", pd.name)
     else:
         if is_payslip(pd):
@@ -68,10 +73,18 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
         else:
             rep.kind = "statement"
             rep.statement = parse_statement(pd)
+            if pd.ocr:
+                rep.rows_reread = ocr.repair(pd, rep.statement)
+                rep.findings += scan.unverifiable(pd, rep.statement)
+                rep.findings += scan.patches(pd, rep.statement)
+            known = frozenset(p for b in (model.banks.values() if model else ())
+                              for p in b["ifsc_prefixes"])
             rep.findings += structure.run(pd, rep.statement)
             rep.findings += balance.run(rep.statement)
-            rep.findings += formats.run(rep.statement)
-            if model is not None and use_provenance:
+            rep.findings += formats.run(rep.statement, known, ocr=pd.ocr)
+            rep.findings += timestamps.run(rep.statement, ocr=pd.ocr)
+            rep.findings += income.run(rep.statement)
+            if model is not None and use_provenance and not pd.ocr:
                 rep.bank = bank if bank in model.banks else model.claimed_bank(pd)
                 rep.findings += model.check(pd, rep.bank)
     rep.score = combine(rep.findings)

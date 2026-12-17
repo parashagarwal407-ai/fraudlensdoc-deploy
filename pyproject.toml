@@ -4,13 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doctrace-rings"
-version = "0.1.0"
+version = "0.2.0"
 description = "Open forensics for PDF bank statements and payslips used in Indian lending"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+doctrace = ["data/*"]
 
 [tool.ruff]
 line-length = 100
