@@ -11,6 +11,10 @@ A group is scored on coordination (shared kit, devices, little-known employers, 
 agent), scaled by how many of its documents carry warnings. Unrelated forgers who
 happen to use the same popular tool share a kit but nothing else, so they stay low;
 a family sharing a phone shares a device but has clean documents, so it stays low.
+A file that was only re-saved by another program doesn't count as a warning here: honest
+agents often pass every customer's PDF through the same tool.
+
+Blank agents, employers and devices are unknown, not shared, so they never link anything.
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ class Application:
     device: str
     risk: float
     dna: set[str] = field(default_factory=set)
+    wrapper_only: bool = False  # only the file's wrapper looks odd, nothing in its content
 
 
 @dataclass
@@ -73,11 +78,15 @@ def kit_link(dna_a: set[str], dna_b: set[str], sig_a: list[int], sig_b: list[int
     return None
 
 
-def build_graph(apps: list[Application]) -> nx.Graph:
+def build_graph(apps: list[Application], seen_employers: dict[str, int] | None = None
+                ) -> nx.Graph:
+    """`seen_employers` counts earlier applications per employer, so that a large employer
+    isn't taken for a little-known one just because the batch is small."""
+    seen = seen_employers or {}
     g = nx.Graph()
     for a in apps:
         g.add_node(a.app_id, dsa=a.dsa, employer=a.employer, device=a.device, risk=a.risk,
-                   dna=sorted(a.dna))
+                   dna=sorted(a.dna), warning=a.risk >= WARNING and not a.wrapper_only)
 
     def link(a: str, b: str, kind: str, value: str) -> None:
         if g.has_edge(a, b):
@@ -89,13 +98,15 @@ def build_graph(apps: list[Application]) -> nx.Graph:
     by_device: dict[str, list[str]] = {}
     by_employer: dict[str, list[str]] = {}
     for a in apps:
-        by_device.setdefault(a.device, []).append(a.app_id)
-        by_employer.setdefault(a.employer, []).append(a.app_id)
+        if a.device:
+            by_device.setdefault(a.device, []).append(a.app_id)
+        if a.employer:
+            by_employer.setdefault(a.employer, []).append(a.app_id)
     for device, ids in by_device.items():
         for x, y in combinations(ids, 2):
             link(x, y, "device", device)
     for employer, ids in by_employer.items():
-        if 2 <= len(ids) <= SMALL_EMPLOYER:
+        if len(ids) >= 2 and len(ids) + seen.get(employer, 0) <= SMALL_EMPLOYER:
             for x, y in combinations(ids, 2):
                 link(x, y, "employer", employer)
 
@@ -122,17 +133,17 @@ def score_clusters(g: nx.Graph) -> list[Cluster]:
     for i, comp in enumerate(c for c in nx.connected_components(g) if len(c) >= 2):
         sub = g.subgraph(comp)
         members = sorted(comp)
-        risks = [g.nodes[m]["risk"] for m in members]
+        warnings = sum(g.nodes[m]["warning"] for m in members)
         kinds = set().union(*(d["kinds"] for _, _, d in sub.edges(data=True)))
         values = set().union(*(d["values"] for _, _, d in sub.edges(data=True)))
-        dsas = Counter(g.nodes[m]["dsa"] for m in members)
-        top_dsa, top_n = dsas.most_common(1)[0]
+        dsas = Counter(g.nodes[m]["dsa"] for m in members if g.nodes[m]["dsa"])
+        top_dsa, top_n = dsas.most_common(1)[0] if dsas else ("", 0)
         parts = {
             "shared_kit": 1.0 if "kit" in kinds else 0.0,
             "shared_device": 1.0 if "device" in kinds else 0.0,
             "small_employer": 1.0 if "employer" in kinds else 0.0,
             "one_agent": top_n / len(members) if top_n >= 3 else 0.0,
-            "documents_with_warnings": sum(r >= WARNING for r in risks) / len(risks),
+            "documents_with_warnings": warnings / len(members),
         }
         coordination = (0.35 * parts["shared_kit"] + 0.25 * parts["shared_device"]
                         + 0.2 * parts["small_employer"] + 0.2 * parts["one_agent"])
@@ -141,7 +152,8 @@ def score_clusters(g: nx.Graph) -> list[Cluster]:
         for v in sorted(values):
             kind, _, value = v.partition(":")
             shared.setdefault(kind, []).append(value)
-        shared["agent"] = [f"{top_dsa} ({top_n} of {len(members)})"]
+        if top_dsa:
+            shared["agent"] = [f"{top_dsa} ({top_n} of {len(members)})"]
         clusters.append(Cluster(i, members, round(score, 3), parts, shared))
     clusters.sort(key=lambda c: (-c.score, -c.size))
     for rank, c in enumerate(clusters):
@@ -152,11 +164,14 @@ def score_clusters(g: nx.Graph) -> list[Cluster]:
 def explain(c: Cluster) -> str:
     bits = []
     if c.shared.get("kit"):
-        bits.append(f"documents made with the same forgery kit ({', '.join(c.shared['kit'][:2])})")
+        kits = ", ".join(k.removeprefix("tool:") for k in c.shared["kit"][:2])
+        bits.append(f"documents made with the same forgery kit ({kits})")
     if c.shared.get("device"):
-        bits.append(f"{len(c.shared['device'])} shared device(s)")
+        n = len(c.shared["device"])
+        bits.append(f"{n} shared device{'s' if n > 1 else ''}")
     if c.shared.get("employer"):
-        bits.append(f"a little-known employer in common ({c.shared['employer'][0]})")
+        bits.append(f"little-known employers in common ({', '.join(c.shared['employer'][:2])})")
     risky = round(c.parts["documents_with_warnings"] * c.size)
     head = f"{c.size} applications, {risky} with document warnings"
-    return f"{head}; linked by " + "; ".join(bits) + f"; agent {c.shared['agent'][0]}."
+    agent = f"; agent {c.shared['agent'][0]}" if c.shared.get("agent") else ""
+    return f"{head}; linked by " + "; ".join(bits) + agent + "."

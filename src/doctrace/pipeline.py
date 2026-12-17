@@ -89,6 +89,8 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
                 rep.findings += model.check(pd, rep.bank)
     rep.score = combine(rep.findings)
     rep.action = route(rep.risk)
-    rep.dna = dna_tokens(pd, rep.findings)
+    # A file that only passed through another program holds no trace of a forger. Without this,
+    # an honest agent who compresses every customer's PDF would look like a ring.
+    rep.dna = set() if rep.score.wrapper_only else dna_tokens(pd, rep.findings)
     rep.seconds = round(time.perf_counter() - t0, 3)
     return rep

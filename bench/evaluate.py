@@ -42,6 +42,7 @@ def summarize(rel: str, pair: str = "") -> dict:
     return {
         "file": rel, "kind": rep.kind, "bank": rep.bank, "risk": rep.risk, "action": rep.action,
         "seconds": rep.seconds, "dna": sorted(rep.dna),
+        "wrapper_only": bool(rep.score and rep.score.wrapper_only),
         "findings": [{"check_id": f.check_id, "severity": f.severity, "page": f.page,
                       "message": f.message} for f in rep.findings],
     }
@@ -132,7 +133,8 @@ def main() -> None:
 
     # ---- rings -------------------------------------------------------------------
     apps = [Application(a["app_id"], a["dsa"], a["employer"], a["device"],
-                        res[a["doc"]]["risk"], set(res[a["doc"]]["dna"])) for a in stream]
+                        res[a["doc"]]["risk"], set(res[a["doc"]]["dna"]),
+                        res[a["doc"]]["wrapper_only"]) for a in stream]
     truth = {a["app_id"]: a for a in stream}
     clusters = score_clusters(build_graph(apps))
     hot = [c for c in clusters if c.score >= RING_HOLD]
