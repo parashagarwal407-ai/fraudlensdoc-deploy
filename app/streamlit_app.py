@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -23,6 +24,9 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
+from doctrace import aa  # noqa: E402
+from doctrace.casenote import case_note  # noqa: E402
+from doctrace.checks import income  # noqa: E402
 from doctrace.export import STATUS_LABELS, status, summary_row, to_record  # noqa: E402
 from doctrace.money import format_inr  # noqa: E402
 from doctrace.parse.pdf import parse_pdf  # noqa: E402
@@ -37,15 +41,24 @@ from doctrace.rings.graph import (  # noqa: E402
     score_clusters,
 )
 from doctrace.router import EXPLAIN, LABELS, RING_HOLD, route  # noqa: E402
+from doctrace.score import learned  # noqa: E402
+from doctrace.security.audit import AuditLog  # noqa: E402
+from doctrace.security.auth import Accounts  # noqa: E402
 
 OUT = ROOT / "bench" / "out"
 # Fingerprints of real banks, made by `python -m bench.evaluate_private --save-model`.
 # Git-ignored; never published. Used only when present on this machine.
 PRIVATE_MODEL = ROOT / "data" / "private" / "model.json"
+# Sign-in is required as soon as an account exists (python -m doctrace.security.auth add NAME).
+ACCOUNTS = ROOT / "var" / "accounts.json"
+LOG = AuditLog(ROOT / "var" / "decisions.jsonl")
+CHECK_NAMES = {"integrity": "Document check", "provenance": "Bank fingerprint",
+               "ring": "Ring", "bank": "Bank's own record"}
 ICONS = {"continue": "🟢", "aa_step_up": "🟠", "manual_review": "🔴", "hold": "🟣",
          "locked": "🔒", "unreadable": "⚠️", "no_text": "⚪"}
 COLOURS = {"continue": "#2e7d32", "aa_step_up": "#b26a00", "manual_review": "#c62828",
            "hold": "#6a1b9a"}
+RISK_BAR = st.column_config.ProgressColumn(min_value=0.0, max_value=1.0, format="%.2f")
 ORDER = {"hold": 0, "manual_review": 1, "aa_step_up": 2, "continue": 3}
 SAMPLES = {
     "Genuine statement (Kaveri National Bank)": ("genuine", None),
@@ -147,36 +160,52 @@ def render_page(data: bytes, password: str | None, page_no: int, boxes: list) ->
 
 
 # ---------------------------------------------------------------------------- views
-def show_report(rep: Report, data: bytes, password: str | None, key: str) -> None:
+def show_report(rep: Report, key: str) -> None:
+    """Action, reasons with evidence boxed on the page, and what the reviewer can do next."""
     if rep.score is None:
         return
     c1, c2, c3, c4 = st.columns([1.6, 0.8, 1.6, 0.8])
     c1.markdown(f"**Suggested action**<br>{badge(rep.action)}", unsafe_allow_html=True)
     c2.metric("Risk", f"{rep.risk:.2f}")
-    c3.metric("Bank", bank_names().get(rep.bank or "", "not recognised"))
+    c3.markdown("Bank<br><span style='font-size:1.5rem;line-height:1.9'>"
+                f"{bank_names().get(rep.bank or '', 'Not recognised')}</span>",
+                unsafe_allow_html=True)
     c4.metric("Checked in", f"{rep.seconds:.2f}s")
     st.caption(EXPLAIN[rep.action] + " The reviewer decides; nothing is rejected automatically.")
-    if rep.kind == "statement" and rep.bank is None:
+    if rep.bank_check == "matches":
+        st.success("Every transaction matches the bank's own record. That settles the doubts "
+                   "about the file itself.")
+    elif rep.bank_check == "other account":
+        st.warning("The bank data shares almost no rows with this document. It's probably for "
+                   "another account or period, so nothing was concluded from it.")
+    elif rep.bank_check == "partly read":
+        st.info("No difference from the bank's record was found, but some rows of this scan "
+                "couldn't be read, so this isn't a full match.")
+    if rep.score.wrapper_only and not rep.bank_check:
+        st.info("Only the file's wrapper differs; nothing in its content looks changed. Removing "
+                "a password or forwarding a file does this too, so ask for a fresh copy rather "
+                "than suspecting the applicant.")
+    if rep.kind == "statement" and rep.bank is None and not rep.parsed.ocr:
         st.info("The bank wasn't recognised, so the check that the bank's own system made this "
-                "file was skipped. The other checks still ran. If you know the bank, choose it "
-                "above.")
+                "file was skipped. The other checks still ran.")
 
     left, right = st.columns([1.05, 1])
     with left:
         st.subheader("Why")
-        if not rep.findings:
+        shown = [(f, s) for f, s in rep.score.reasons if f.severity >= 0.05]
+        if not shown:
             st.success("No warning signs found.")
-        for f, share in rep.score.reasons:
-            if f.severity < 0.05:
-                continue
-            icon = {"integrity": "🧾", "provenance": "🏦", "ring": "🕸️"}[f.layer]
+        for f, share in shown:
             where = f" · page {f.page + 1}" if f.page is not None else ""
-            st.markdown(f"{icon} **{f.message}**  \n"
-                        f"<span style='color:#666;font-size:0.8rem'>{f.check_id}{where} · "
-                        f"adds {share:.2f} to the risk</span>", unsafe_allow_html=True)
-        if rep.dna:
-            st.markdown("**Forgery DNA** (traces that link this document to others made the "
-                        "same way): " + ", ".join(f"`{t}`" for t in sorted(rep.dna)))
+            st.markdown(f"**{f.message}**  \n<span style='color:#5b6472;font-size:0.85rem'>"
+                        f"{CHECK_NAMES[f.layer]}{where} · adds {share:.2f} to the risk · "
+                        f"{f.check_id}</span>", unsafe_allow_html=True)
+        listed = {id(f) for f, _ in shown}
+        more = [f for f in rep.findings if f.severity >= 0.2 and id(f) not in listed]
+        if more:
+            with st.expander(f"{len(more)} more like these"):
+                st.markdown("\n".join(f"- {f.message}" for f in more[:40]))
+        facts(rep)
     with right:
         if rep.parsed.ok and rep.parsed.page_count:
             marked = sorted({f.page for f in rep.findings if f.bbox and f.page is not None})
@@ -184,10 +213,82 @@ def show_report(rep: Report, data: bytes, password: str | None, key: str) -> Non
             default = marked[0] if marked else 0
             page_no = st.selectbox("Page", options, index=options.index(default),
                                    format_func=lambda p: f"Page {p + 1}"
-                                   + ("  ⚠️" if p in marked else ""), key=f"page_{key}")
-            boxes = [f.bbox for f in rep.findings if f.bbox and f.page == page_no]
-            st.image(render_page(data, password, page_no, boxes),
-                     caption="Red boxes show where the evidence is.", width="stretch")
+                                   + ("  (evidence here)" if p in marked else ""),
+                                   key=f"page_{key}")
+            boxes = [rep.parsed.printed(page_no, f.bbox) for f in rep.findings
+                     if f.bbox and f.page == page_no]
+            st.image(render_page(rep.parsed.data, rep.parsed.password_used, page_no, boxes),
+                     caption="Red boxes show where the evidence is." if boxes else None,
+                     width="stretch")
+
+
+def facts(rep: Report) -> None:
+    """Supporting detail under the reasons: income, the learned second opinion, forgery DNA."""
+    if rep.statement and rep.statement.readable:
+        inc = income.read(rep.statement)
+        line = f"{len(rep.statement.txns)} transactions read and rechecked."
+        if inc.usual:
+            line += (f" {len(inc.credits)} salary credit(s), usually "
+                     f"**{format_inr(inc.usual)}**.")
+        st.markdown(line)
+    if rep.kind == "statement" and not rep.parsed.ocr and rep.bank_check != "differs":
+        second = learned.opinion(rep.findings)
+        if second:
+            p, why = second
+            with st.expander(f"Second opinion from machine learning: {100 * p:.0f}% likely "
+                             "forged"):
+                st.markdown("CatBoost, trained on fictional forgeries, weighing the same "
+                            "evidence. It advises; it never changes the suggested action.")
+                if why:
+                    st.dataframe(pd.DataFrame(
+                        [{"Evidence": k, "Push (SHAP)": round(v, 2)} for k, v in why]),
+                        hide_index=True, width="stretch")
+    if rep.dna:
+        st.markdown("**Forgery DNA** (traces that link this document to others made the "
+                    "same way): " + ", ".join(f"`{t}`" for t in sorted(rep.dna)))
+
+
+def bank_record_panel(rep: Report, key: str) -> Report:
+    """The Account Aggregator step-up: compare with the bank's own data."""
+    if rep.kind != "statement" or rep.statement is None or not rep.statement.readable:
+        return rep
+    with st.expander("Compare with the bank's own record (Account Aggregator)"):
+        st.caption("Upload the deposit data received through the Account Aggregator network "
+                   "(JSON). Live data needs a regulated lender; for the fictional banks, the "
+                   "Live challenge page supplies a simulated response.")
+        up = st.file_uploader("Account Aggregator data", type=["json"], key=f"aa_{key}")
+        if up is not None:
+            try:
+                return aa.verify(rep, aa.load(up.getvalue()))
+            except ValueError as exc:
+                st.error(str(exc))
+    return rep
+
+
+def decision_panel(rep: Report, key: str) -> None:
+    """Case note, findings download and the reviewer's recorded decision."""
+    st.subheader("Finish the case")
+    note = case_note(rep, bank_names().get(rep.bank or "", ""))
+    c1, c2 = st.columns(2)
+    c1.download_button("Download case note", note, f"{Path(rep.name).stem}_case_note.md",
+                       "text/markdown", key=f"note_{key}", width="stretch")
+    c2.download_button("Download findings (JSON)",
+                       json.dumps(to_record(rep, bank_names()), indent=2, ensure_ascii=False),
+                       f"{Path(rep.name).stem}_findings.json", "application/json",
+                       key=f"json_{key}", width="stretch")
+    with st.form(f"decide_{key}"):
+        choice = st.radio("Your decision", list(LABELS), index=list(LABELS).index(rep.action),
+                          format_func=LABELS.get, horizontal=True)
+        why = st.text_input("Reason (required if you disagree with the suggestion)",
+                            help="Don't enter names or account numbers.")
+        if st.form_submit_button("Record decision", type="primary"):
+            if choice != rep.action and not why.strip():
+                st.error("Add a reason, because this differs from the suggested action.")
+            else:
+                e = LOG.record(st.session_state.get("user", "demo reviewer"),
+                               hashlib.sha256(rep.parsed.data).hexdigest(), rep.action, choice,
+                               why.strip())
+                st.success(f"Recorded as entry {e['n']} in the decision log.")
 
 
 def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> None:
@@ -239,14 +340,15 @@ def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> 
     st.plotly_chart(group_figure(group, [*apps, new]), width="stretch", key=f"fig_{key}")
 
 
-def tab_upload() -> None:
+def page_upload() -> None:
     model = load_model()
-    st.subheader("Upload bank statements")
-    st.markdown("Drop in one or more PDF bank statements; payslips work too. Each file gets a "
-                "suggested action, the reasons in plain English, and red boxes on the page "
-                "where the evidence is. Files are checked **in memory on this computer**: "
-                "nothing is sent over the internet or saved.")
-    files = st.file_uploader("Bank statement PDFs", type=["pdf"], accept_multiple_files=True)
+    st.header("Check documents")
+    st.markdown("Add bank statements or payslips: PDFs, scans or photos. Each gets a suggested "
+                "action and the reasons, boxed on the page. Files are checked in memory by "
+                "the machine running this app and never saved. On a shared demo, use fictional "
+                "documents only.")
+    files = st.file_uploader("Statements and payslips", type=["pdf", "jpg", "jpeg", "png"],
+                             accept_multiple_files=True)
     c1, c2 = st.columns(2)
     pw_text = c1.text_input(
         "Password, if the PDFs are locked", type="password",
@@ -257,9 +359,9 @@ def tab_upload() -> None:
                           help="Used to compare the file with that bank's genuine statements.")
     claimed = next((k for k, v in names.items() if v == choice), None)
     if model is None:
-        st.caption("No bank fingerprints on this machine, so only the integrity checks run.")
+        st.caption("No bank fingerprints on this machine, so that check is skipped.")
     if not files:
-        st.info("No file yet. To try it first, open the **Sample documents** tab.")
+        st.info("No file yet. To try it first, open **Sample documents**.")
         return
 
     passwords = tuple(p.strip() for p in pw_text.split(",") if p.strip())
@@ -274,7 +376,7 @@ def tab_upload() -> None:
         fresh[key] = cache[key]
         return cache[key]
 
-    with st.spinner(f"Checking {len(files)} file(s)..."):
+    with st.spinner(f"Checking {len(files)} file(s). Scans take a few seconds each."):
         reports = [check(f.getvalue(), f.name) for f in files]
         # A payslip is checked against a bank statement uploaded with it.
         statements = [r for r in reports if r.kind == "statement" and r.statement]
@@ -293,37 +395,96 @@ def tab_upload() -> None:
     rows = [summary_row(r, names) for r in reports]
     for row, s in zip(rows, by_status, strict=True):
         row["Suggested action"] = f"{ICONS[s]} {row['Suggested action']}"
-    df = pd.DataFrame(rows)
+    pick = 0
     if len(reports) > 1:
-        cols = st.columns(4)
-        for col, key in zip(cols, ["hold", "manual_review", "aa_step_up", "continue"],
-                            strict=True):
-            col.markdown(f"{badge(key, False)}<br><b style='font-size:1.6rem'>"
-                         f"{by_status.count(key)}</b>", unsafe_allow_html=True)
-    st.dataframe(df, hide_index=True, width="stretch",
-                 column_config={"Risk": st.column_config.ProgressColumn(
-                     "Risk", min_value=0.0, max_value=1.0, format="%.2f")})
-    st.download_button("Download summary (CSV)", df.to_csv(index=False).encode(),
-                       "doctrace_summary.csv", "text/csv")
-
+        df = pd.DataFrame(rows)
+        action_counts(by_status.count)
+        st.dataframe(df, hide_index=True, width="stretch", column_config={"Risk": RISK_BAR})
+        st.download_button("Download summary (CSV)", df.to_csv(index=False).encode(),
+                           "summary.csv", "text/csv")
+        order = sorted(range(len(reports)), key=lambda i: -reports[i].risk)
+        pick = st.selectbox("Open a file", order, format_func=lambda i: f"{rows[i]['File']}  ·  "
+                            f"{rows[i]['Suggested action']}")
     st.divider()
-    order = sorted(range(len(reports)), key=lambda i: -reports[i].risk)
-    pick = st.selectbox("Open a file", order, format_func=lambda i: f"{rows[i]['File']}  ·  "
-                        f"{rows[i]['Suggested action']}")
     rep = reports[pick]
     s = status(rep)
     if s in ("locked", "unreadable", "no_text"):
         st.warning(f"{ICONS[s]} {STATUS_LABELS[s]}. " + rep.findings[0].message)
         return
-    show_report(rep, rep.parsed.data, rep.parsed.password_used, f"upload_{pick}")
-    st.download_button("Download this file's findings (JSON)",
-                       json.dumps(to_record(rep, names), indent=2, ensure_ascii=False),
-                       f"{Path(rep.name).stem}_findings.json", "application/json")
-    st.divider()
+    slot = st.container()
+    rep = bank_record_panel(rep, f"upload_{pick}")
+    with slot:
+        show_report(rep, f"upload_{pick}")
     ring_panel(rep, f"upload_{pick}")
+    decision_panel(rep, f"upload_{pick}")
 
 
-def tab_document() -> None:
+def action_counts(count) -> None:
+    cols = st.columns(4)
+    for col, key in zip(cols, ["hold", "manual_review", "aa_step_up", "continue"], strict=True):
+        col.markdown(f"{badge(key, False)}<br><b style='font-size:1.6rem'>{count(key)}</b>",
+                     unsafe_allow_html=True)
+
+
+@st.cache_data
+def challenge_files() -> dict[str, str]:
+    """Genuine fictional statements to hand out. Narmada's aren't protected, so any editor
+    opens them."""
+    rows = [r["file"] for r in load_manifest() if r["set"] == "genuine" and r["split"] == "test"
+            and r["bank"] == "nfb"]
+    return {f"Statement {i}": f for i, f in enumerate(rows[:6], 1)}
+
+
+def page_challenge() -> None:
+    st.header("Live challenge: try to fool it")
+    if not demo_ready():
+        return
+    files = challenge_files()
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**1. Take a genuine statement**")
+        pick = st.selectbox("Fictional bank, fictional person", list(files))
+        original = (OUT / files[pick]).read_bytes()
+        st.download_button("Download the PDF", original, "challenge_statement.pdf",
+                           "application/pdf", type="primary", width="stretch")
+    with c2:
+        st.markdown("**2. Change anything**")
+        st.markdown("Use any PDF editor. Raise the salary, fix the balances if you like, or "
+                    "print it and take a photo.")
+    with c3:
+        st.markdown("**3. Bring it back**")
+        up = st.file_uploader("Your version", type=["pdf", "jpg", "jpeg", "png"], key="challenge")
+    if up is None:
+        return
+    key = hashlib.sha1(up.getvalue()).hexdigest()
+    if st.session_state.get("challenge_key") != key:
+        with st.spinner("Checking"):
+            st.session_state["challenge_rep"] = analyze(up.getvalue(), load_model(), name=up.name)
+        st.session_state["challenge_key"] = key
+    rep = st.session_state["challenge_rep"]
+    st.divider()
+    if status(rep) in ("locked", "unreadable", "no_text"):
+        st.warning(STATUS_LABELS[status(rep)] + ". " + rep.findings[0].message)
+        return
+    # whichever statement was handed out, find the one this file came from
+    truths = [parse_statement(parse_pdf(OUT / f)) for f in files.values()]
+    shared = [aa.overlap(rep.statement, aa.load(aa.dump(t))) if rep.statement else 0.0
+              for t in truths]
+    truth = truths[shared.index(max(shared))]
+    settle = st.toggle("Compare with the bank's own record (simulated Account Aggregator reply)",
+                       help="In real use this comes from the bank, with the applicant's consent.")
+    if settle:
+        alone = rep.action
+        rep = aa.verify(rep, aa.load(aa.dump(truth)))
+        if rep.bank_check == "differs" and alone == "continue":
+            st.error("The file alone looked clean. The bank's own record shows what was changed. "
+                     "This is why doubts go to an Account Aggregator check.")
+    show_report(rep, "challenge")
+    ring_panel(rep, "challenge")
+
+
+def page_samples() -> None:
+    st.header("Sample documents")
     if not demo_ready():
         return
     st.markdown("Documents from the fictional benchmark banks, with the answer key shown.")
@@ -349,12 +510,14 @@ def tab_document() -> None:
                    f"{row['old']} → {row['new']}.")
     data = (OUT / row["file"]).read_bytes()
     rep = analyze(data, load_model(), statement=pair, name=row["file"])
-    show_report(rep, data, None, "sample")
-    st.divider()
+    show_report(rep, "sample")
     ring_panel(rep, f"sample_{label}", details)
 
 
-def tab_rings() -> None:
+def page_rings() -> None:
+    st.header("Rings")
+    if not demo_ready():
+        return
     apps = stream_apps()
     g = build_graph(apps)
     clusters = score_clusters(g)
@@ -420,7 +583,10 @@ def group_figure(c, apps: list[Application]) -> go.Figure:
     return fig
 
 
-def tab_queue() -> None:
+def page_queue() -> None:
+    st.header("Review queue")
+    if not demo_ready():
+        return
     stream, analysis = load_stream()
     apps = stream_apps()
     clusters = score_clusters(build_graph(apps))
@@ -437,43 +603,86 @@ def tab_queue() -> None:
                      "Main reason": top["message"] if top and top["severity"] >= 0.2 else ""})
     df = pd.DataFrame(rows).sort_values(["_order", "Document risk"], ascending=[True, False])
     counts = df["Suggested action"].value_counts()
-    cols = st.columns(4)
-    for col, key in zip(cols, ["hold", "manual_review", "aa_step_up", "continue"], strict=True):
-        col.markdown(f"{badge(key, False)}<br><b style='font-size:1.6rem'>"
-                     f"{counts.get(LABELS[key], 0)}</b>", unsafe_allow_html=True)
+    action_counts(lambda key: counts.get(LABELS[key], 0))
     pick = st.multiselect("Show", list(LABELS.values()), default=list(LABELS.values())[1:])
     st.dataframe(df[df["Suggested action"].isin(pick)].drop(columns="_order"), hide_index=True,
                  width="stretch", height=520,
-                 column_config={"Document risk": st.column_config.ProgressColumn(
-                     "Document risk", min_value=0.0, max_value=1.0, format="%.2f")})
+                 column_config={"Document risk": RISK_BAR})
     st.caption("Simulated application stream. Ring membership can raise a clean-looking "
                "application to manual review or hold.")
 
 
-def tab_results() -> None:
-    path = OUT / "results.md"
-    if not path.exists():
+def page_results() -> None:
+    st.header("Measured results")
+    shown = False
+    for name in ("results.md", "stress.md", "learned.md"):
+        if (OUT / name).exists():
+            text = re.sub(r"^## ", "#### ", (OUT / name).read_text(), flags=re.MULTILINE)
+            st.markdown(re.sub(r"^# ", "### ", text, flags=re.MULTILINE))
+            shown = True
+    if not shown:
         st.warning("Run `python -m bench.evaluate` first.")
+
+
+def page_log() -> None:
+    st.header("Decision log")
+    st.markdown("Each entry is locked to the one before it, so changing an old decision shows. "
+                "It stores the file's fingerprint and the decision, never the document.")
+    rows = LOG.entries()
+    if not rows:
+        st.info("No decisions yet. Record one at the end of a document check.")
         return
-    st.markdown(path.read_text())
+    broken = LOG.verify()
+    if broken:
+        st.error(f"Entry {broken} or the one before it was changed after it was recorded.")
+    else:
+        st.success(f"{len(rows)} entries, all intact. Latest seal: {LOG.head[:16]}")
+    if st.session_state.get("role") == "reviewer":
+        rows = [r for r in rows if r["user"] == st.session_state["user"]]
+    st.dataframe(pd.DataFrame([{
+        "#": r["n"], "When (UTC)": r["at"][:16].replace("T", " "), "Reviewer": r["user"],
+        "File fingerprint": r["file_sha256"][:12], "Suggested": LABELS.get(r["suggested"]),
+        "Decision": LABELS.get(r["decision"]), "Reason": r["note"]} for r in reversed(rows)]),
+        hide_index=True, width="stretch")
+
+
+def sign_in() -> bool:
+    """True when the visitor may use the app."""
+    if not ACCOUNTS.exists() or st.session_state.get("user"):
+        return True
+    _, mid, _ = st.columns([1, 1.2, 1])
+    with mid, st.form("sign_in"):
+        st.header("FraudLensDoc")
+        user = st.text_input("Name")
+        password = st.text_input("Password", type="password")
+        code = st.text_input("6-digit code from your authenticator app", max_chars=6)
+        if st.form_submit_button("Sign in", type="primary", width="stretch"):
+            role = Accounts(ACCOUNTS).sign_in(user.strip(), password, code)
+            if role:
+                st.session_state.update(user=user.strip(), role=role)
+                st.rerun()
+            st.error("Those details don't match, or the code was already used. After five tries "
+                     "the account locks for five minutes.")
+    return False
 
 
 # ---------------------------------------------------------------------------- page
-st.title("🔎 FraudLensDoc")
-st.markdown("Forensics for PDF bank statements and payslips in Indian lending: **is the file "
-            "edited, did the claimed bank really make it, and is it part of a ring?** "
-            f"Amounts shown Indian-style, e.g. {format_inr(123456)}.")
-tabs = st.tabs(["Upload statements", "Sample documents", "Ring view", "Review queue",
-               "Benchmark results"])
-with tabs[0]:
-    tab_upload()
-with tabs[1]:
-    tab_document()
-with tabs[2]:
-    if demo_ready():
-        tab_rings()
-with tabs[3]:
-    if demo_ready():
-        tab_queue()
-with tabs[4]:
-    tab_results()
+if sign_in():
+    pages = [st.Page(page_upload, title="Check documents", icon=":material/upload_file:",
+                     default=True),
+             st.Page(page_challenge, title="Live challenge", icon=":material/edit_document:"),
+             st.Page(page_samples, title="Sample documents", icon=":material/folder_open:"),
+             st.Page(page_rings, title="Rings", icon=":material/hub:"),
+             st.Page(page_queue, title="Review queue", icon=":material/checklist:"),
+             st.Page(page_log, title="Decision log", icon=":material/verified_user:"),
+             st.Page(page_results, title="Measured results", icon=":material/monitoring:")]
+    nav = st.navigation(pages)
+    with st.sidebar:
+        st.markdown("### FraudLensDoc")
+        st.caption("Was the file edited? Did the bank really make it? Is it part of a ring?")
+        if st.session_state.get("user"):
+            st.caption(f"Signed in as {st.session_state['user']} ({st.session_state['role']})")
+            if st.button("Sign out"):
+                st.session_state.clear()
+                st.rerun()
+    nav.run()
