@@ -122,6 +122,7 @@ def read_scan(pd: ParsedDoc) -> bool:
             pd.words[i] = _words(result, i, 72 / zooms[i])
             pd.tilt[i] = _level(pd.words[i])
     pd.ocr = pd.has_text
+    pd.unread_pages = {i for i, words in enumerate(pd.words) if not words}
     return pd.ocr
 
 

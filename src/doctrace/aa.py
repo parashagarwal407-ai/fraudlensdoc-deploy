@@ -373,11 +373,11 @@ def verify(report, bank: list[AATxn]):
         if found and not sure:  # only rows the scan reader missed or garbled
             return replace(report, bank_check="partly read")
         found = sure
-    elif st.unread_days:
-        # some banks print a date once for several rows; the rows we couldn't read aren't
-        # missing from the document, only from our list
+    elif st.unread_days or report.parsed.unread_pages:
+        # rows we saw but couldn't read, or on a page that is only a picture, aren't missing
+        # from the document, only from our list
         gone = [f for f in found if f.check_id == "bank.row_missing"
-                and f.evidence["day"] in st.unread_days]
+                and (report.parsed.unread_pages or f.evidence["day"] in st.unread_days)]
         if gone and len(gone) == len(found):
             return replace(report, action=_at_least(report.action, "aa_step_up"),
                            bank_check="partly read")

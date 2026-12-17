@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text()
+OUT = ROOT / "bench" / "out"
 LIMITS = (ROOT / "docs" / "LIMITS.md").read_text()
 
 
@@ -45,6 +46,8 @@ def test_requirements_cover_every_third_party_import():
     seen: set[str] = set()
     for folder in ("src", "api", "app", "bench", "tests"):
         for py in (ROOT / folder).rglob("*.py"):
+            if OUT in py.parents:  # generated files and anyone's scratch scripts
+                continue
             for node in ast.walk(ast.parse(py.read_text())):
                 if isinstance(node, ast.Import):
                     seen |= {a.name.split(".")[0] for a in node.names}

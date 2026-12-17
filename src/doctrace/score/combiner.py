@@ -42,6 +42,7 @@ WEIGHTS = {
     "integrity.scan_origin": 1.0,
     "integrity.scan_unread": 1.0,
     "integrity.scan_payslip": 1.0,
+    "integrity.not_read": 1.0,
     "integrity.date_order": 0.6,
     "integrity.date_period": 0.6,
     "integrity.font_copies": 0.5,
@@ -68,6 +69,9 @@ WRAPPER = {"integrity.editor_metadata", "integrity.dates", "integrity.resave",
            "provenance.encryption", "provenance.pdf_version", "provenance.xref_stream",
            "provenance.has_xmp"}
 WRAPPER_CAP = 0.5
+# Questions about where a file came from or what we could read, not signs that it was changed.
+DOUBTS = WRAPPER | {"integrity.scan_origin", "integrity.scan_unread", "integrity.scan_payslip",
+                    "integrity.not_read"}
 FIRM = 0.3  # a finding about the content below this is a doubt, not a claim that it was changed
 
 
@@ -77,6 +81,7 @@ class Score:
     reasons: list[tuple[Finding, float]]  # finding and its share of the risk, largest first
     wrapper_only: bool = False  # only the file's wrapper differs; nothing in its content does
     content: bool = False  # something firm was found in the content, not only in the wrapper
+    looks_edited: bool = False  # firm evidence of a change, not only a doubt
 
 
 def combine(findings: list[Finding]) -> Score:
@@ -99,4 +104,5 @@ def combine(findings: list[Finding]) -> Score:
         risk = min(risk, WRAPPER_CAP)
     total = sum(p for _, p in parts) or 1.0
     reasons = sorted(((f, risk * p / total) for f, p in parts), key=lambda x: -x[1])
-    return Score(round(risk, 3), reasons, wrapper_only, content)
+    edited = any(f.severity >= FIRM and f.check_id not in DOUBTS for f in best.values())
+    return Score(round(risk, 3), reasons, wrapper_only, content, edited)

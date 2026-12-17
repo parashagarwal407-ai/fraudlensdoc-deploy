@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from doctrace.checks import balance, formats, income, payslip, scan, structure, timestamps
+from doctrace.checks import balance, coverage, formats, income, payslip, scan, structure, timestamps
 from doctrace.finding import Finding
 from doctrace.parse import ocr
 from doctrace.parse.payslip import Payslip, is_payslip, parse_payslip
@@ -72,7 +72,8 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
             rep.kind = "payslip"
             rep.payslip = parse_payslip(pd)
             found = payslip.run(rep.payslip, statement)
-            rep.findings += scan.payslip(found) if pd.ocr else found
+            rep.findings += (scan.payslip(found) if pd.ocr
+                             else found + coverage.payslip(rep.payslip))
             rep.findings += structure.run(pd, None)
         else:
             rep.kind = "statement"
@@ -81,6 +82,8 @@ def analyze(source: str | Path | bytes, model: ProvenanceModel | None = None,
                 rep.rows_reread = ocr.repair(pd, rep.statement)
                 rep.findings += scan.unverifiable(pd, rep.statement)
                 rep.findings += scan.patches(pd, rep.statement)
+            else:
+                rep.findings += coverage.statement(pd, rep.statement)
             known = frozenset(p for b in (model.banks.values() if model else ())
                               for p in b["ifsc_prefixes"])
             rep.findings += structure.run(pd, rep.statement)

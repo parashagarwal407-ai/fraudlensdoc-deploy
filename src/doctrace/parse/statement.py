@@ -68,12 +68,17 @@ class Statement:
     ifsc_codes: list[str] = field(default_factory=list)
     ifsc_labelled: list[str] = field(default_factory=list)
     period: tuple[date, date] | None = None
-    unread_days: set[date] = field(default_factory=set)  # days with rows we saw but can't read
+    # rows we saw but can't judge: page, box, and the last date printed above them
+    unread: list[tuple[int, Rect, date]] = field(default_factory=list)
     hidden_words: list[tuple[Word, Word]] = field(default_factory=list)  # (hidden, visible)
 
     @property
     def readable(self) -> bool:
         return len(self.txns) >= 3
+
+    @property
+    def unread_days(self) -> set[date]:
+        return {day for _, _, day in self.unread}
 
 
 def parse_date(tokens: list[str]) -> tuple[date | None, int]:
@@ -290,6 +295,7 @@ def parse_statement(pd: ParsedDoc) -> Statement:
     below = (0.0, 0.0)  # where a wrapped description line starts, and the latest it can start
     late = False  # the opening balance was printed below the rows it belongs to
     for p, words in enumerate(pd.words):
+        gap = gap or (p in pd.unread_pages and bool(st.txns))
         page_rows = rows(words)
         found = headers[p]
         start = 0
@@ -337,13 +343,17 @@ def parse_statement(pd: ParsedDoc) -> Statement:
                     below = below[0], 2 * row[0].bbox[3] - y
                     st.txns[-1].narration += " " + " ".join(tokens)  # wrapped narration
                     st.txns[-1].wrapped += " " + " ".join(tokens)
-                elif st.txns and len(amounts) > 1 and "total" not in lower and _column(
-                        amounts[-1], cols) == "balance":
-                    # a row without a date that moves the balance: don't judge the next sum
-                    if _balance(row, amounts[-1]) != _last_balance(st):
-                        gap = True
-                        st.unread_days.add(st.txns[-1].date)  # it was printed once for the day
-                continue
+                    continue
+                if not st.txns or len(amounts) < 2 or "total" in lower or _column(
+                        amounts[-1], cols) != "balance" or _balance(
+                        row, amounts[-1]) == _last_balance(st):
+                    continue
+                if gap or pd.ocr or not _follows(st, row, amounts):  # a scan may hide the date
+                    # it moves the balance in a way we can't explain: don't judge the next sum
+                    gap = True
+                    st.unread.append((p, _union([w.bbox for w in row]), st.txns[-1].date))
+                    continue
+                d = st.txns[-1].date  # the date is printed once for several rows
             if not amounts:
                 continue
             if inferred:  # no header to trust: ignore numbers far from any column
@@ -388,6 +398,17 @@ def parse_statement(pd: ParsedDoc) -> Statement:
     _newest_last(st)
     _sign_unsigned(st)
     return st
+
+
+def _follows(st: Statement, row: list[Word], amounts: list[Word]) -> bool:
+    """Does a row without a date fit the row above it? Listed oldest first, its own amount leads
+    from that balance to this one; newest first, the amount of the row above does."""
+    above, balance = st.txns[-1], _balance(row, amounts[-1])
+    if above.balance is None:
+        return False
+    own = [abs(parse_amount(w.text)) for w in amounts[:-1]]
+    theirs = [abs(x) for x in (above.debit, above.credit, above.unsigned) if x]
+    return any(abs(abs(balance - above.balance) - x) <= 0.011 for x in [*own, *theirs])
 
 
 def _last_balance(st: Statement) -> float | None:

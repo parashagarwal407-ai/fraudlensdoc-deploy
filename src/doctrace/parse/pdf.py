@@ -71,6 +71,7 @@ class ParsedDoc:
     password_used: str | None = None
     ocr: bool = False  # words were read from page images, so fonts and write order are unknown
     tilt: dict[int, float] = field(default_factory=dict)  # slope removed from each scanned page
+    unread_pages: set[int] = field(default_factory=set)  # damaged, or only a picture
     sha256: str = ""  # of the file as it was sent; a photo's `data` is a PDF made from it
 
     @property
@@ -149,15 +150,17 @@ def _words_with_fonts(page: pymupdf.Page, page_no: int) -> list[Word]:
     return out
 
 
+def _has_big_picture(page: pymupdf.Page, share: float = 0.3) -> bool:
+    area = abs(page.rect)
+    return any(abs(pymupdf.Rect(im["bbox"]) & page.rect) > share * area
+               for im in page.get_image_info())
+
+
 def _is_picture(page: pymupdf.Page, words: list[Word]) -> bool:
     """Is this page a scan, whatever text the file also holds? Scanner programs add an
     invisible text layer (their own reading, with its own mistakes) or a line of small print.
     Neither is what the reviewer sees, so such a page is read again from the picture."""
-    if not words or not page.get_images():
-        return False
-    area = abs(page.rect)
-    if not any(abs(pymupdf.Rect(im["bbox"]) & page.rect) > 0.7 * area
-               for im in page.get_image_info()):
+    if not words or not page.get_images() or not _has_big_picture(page, 0.7):
         return False
     if len(words) < FEW_WORDS:
         return True
@@ -244,8 +247,10 @@ def parse_pdf(
                 return pd
             except Exception as exc:  # noqa: BLE001 - a damaged page is kept as an empty one
                 log.info("cannot read page %d: %s", i + 1, type(exc).__name__)
-                facts = ((595, 842), [], [], [], 0)
-            size, words, boxes, fonts, streams = facts
+                facts = ((595, 842), [], [], [], 0, True)
+            size, words, boxes, fonts, streams, unread = facts
+            if unread:
+                pd.unread_pages.add(i)
             pd.page_sizes.append(size)
             pd.words.append(words)
             pd.white_boxes.append(boxes)
@@ -256,13 +261,16 @@ def parse_pdf(
 
 
 def _page_facts(page: pymupdf.Page, i: int) -> tuple:
-    """Size, words, white boxes, fonts and number of content streams of one page."""
+    """Size, words, white boxes, fonts and number of content streams of one page, and whether
+    it shows something we can't read."""
     if sum(im[2] * im[3] for im in page.get_images()) > MAX_PICTURE:
         raise TooLarge
     words = _words_with_fonts(page, i)
-    return ((round(page.rect.width), round(page.rect.height)),
-            [] if _is_picture(page, words) else words, _white_boxes(page),
-            [(f[0], _strip_subset(f[3])) for f in page.get_fonts()], len(page.get_contents()))
+    if _is_picture(page, words):
+        words = []
+    return ((round(page.rect.width), round(page.rect.height)), words, _white_boxes(page),
+            [(f[0], _strip_subset(f[3])) for f in page.get_fonts()], len(page.get_contents()),
+            not words and _has_big_picture(page))
 
 
 def rows(words: list[Word], tol: float = 2.5) -> list[list[Word]]:

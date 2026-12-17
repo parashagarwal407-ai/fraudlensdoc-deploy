@@ -230,7 +230,7 @@ def test_two_accounts_listed_newest_first():
 
 @pytest.mark.parametrize("newest_first", [False, True])
 def test_date_printed_once_for_several_rows(newest_first):
-    """The rows without a date aren't read, so the sum after them can't be judged."""
+    """A row without a date that adds up belongs to the date printed above it."""
     rows = with_balances([("01/07/2026", "A", "100.00", ""), ("01/07/2026", "B", "200.00", ""),
                           ("02/07/2026", "C", "300.00", ""), ("03/07/2026", "D", "", "900.00"),
                           ("03/07/2026", "E", "50.00", ""), ("04/07/2026", "F", "70.00", ""),
@@ -238,9 +238,12 @@ def test_date_printed_once_for_several_rows(newest_first):
     rows = rows[::-1] if newest_first else rows
     once = [("" if i and rows[i - 1][0] == r[0] else r[0], *r[1:]) for i, r in enumerate(rows)]
     clean(page_of(once))
-    if not newest_first:  # the last row isn't read, so the closing balance can't be compared
-        end = [("", "H", "30.00", "", "5,040.00"), ("", "Closing Balance", "", "", "5,040.00")]
+    assert len(analyze(page_of(once)).statement.txns) == len(rows)
+    if not newest_first:
+        end = [("", "H", "30.00", "", "5,070.00"), ("", "Closing Balance", "", "", "5,070.00")]
         clean(page_of(once + end))
+        end[0] = ("", "H", "30.00", "", "5,040.00")  # doesn't add up: a question, not an accusation
+        assert analyze(page_of(once + end)).action == "aa_step_up"
 
 
 def test_withdrawals_printed_with_a_minus():
@@ -660,28 +663,96 @@ def test_scanned_pdf_edited_with_a_text_box_is_caught(knb, tmp_path):
     assert {"integrity.running_balance", "integrity.scan_patch"} <= ids(rep.findings)
 
 
-def test_rows_under_a_date_printed_once_are_not_called_missing():
-    """The bank's record has rows we saw but couldn't read: ask for more, never accuse."""
+def test_rows_under_a_date_printed_once_are_read_or_questioned():
     rows, opening = account()
     full = with_balances(rows, opening)
     once = [("" if i and full[i - 1][0] == r[0] else r[0], *r[1:]) for i, r in enumerate(full)]
     assert sum(not r[0] for r in once) >= 3
     bank = aa.load(aa.dump(parse_statement(parse_pdf(page_of(full, opening=g(opening))))))
-    assert len(bank) == len(rows)
-    honest = aa.verify(analyze(page_of(once, opening=g(opening))), bank)
-    assert (honest.bank_check, honest.action) == ("partly read", "aa_step_up")
-    # a changed amount on a row we did read is still found
+    honest = analyze(page_of(once, opening=g(opening)))
+    assert len(honest.statement.txns) == len(rows) and honest.action == "continue"
+    assert aa.verify(honest, bank).bank_check == "matches"
+    # an undated row that no longer adds up: ask, don't accuse, and don't call it missing
+    at = next(i for i, r in enumerate(once) if not r[0])
+    d, n, dr, cr, bal = once[at]
+    raised = (d, n, g(parse_amount(dr) + 9000) if dr else "", g(parse_amount(cr) + 9000)
+              if cr else "", bal)
+    odd = analyze(page_of([*once[:at], raised, *once[at + 1:]], opening=g(opening)))
+    assert odd.action == "aa_step_up" and ids(odd.findings) == {"integrity.not_read"}
+    assert odd.findings[0].page is not None and odd.findings[0].bbox
+    assert aa.verify(odd, bank).bank_check == "partly read"
+    # a changed amount on a dated row is still found
     at = next(i for i, r in enumerate(once) if r[0] and r[3])
     d, n, dr, cr, bal = once[at]
-    raised = [*once[:at], (d, n, dr, g(parse_amount(cr) + 20000), bal), *once[at + 1:]]
-    edited = aa.verify(analyze(page_of(raised, opening=g(opening))), bank)
-    assert (edited.bank_check, edited.action) == ("differs", "hold")
-    # a row left out on a day that was read in full is still missing
-    dates = [r[0] for r in full]
-    single = next(i for i, x in enumerate(dates) if dates.count(x) == 1 and i > 3)
-    short = with_balances([r[:4] for i, r in enumerate(full) if i != single], opening)
-    cut = aa.verify(analyze(page_of(short, opening=g(opening))), bank)
-    assert (cut.bank_check, cut.action) == ("differs", "hold")
+    edited = [*once[:at], (d, n, dr, g(parse_amount(cr) + 20000), bal), *once[at + 1:]]
+    assert aa.verify(analyze(page_of(edited, opening=g(opening))), bank).action == "hold"
+
+
+def pages_as_pictures(data: bytes, pages) -> bytes:
+    src, out = pymupdf.open(stream=data), pymupdf.open()
+    for i in range(len(src)):
+        if i in pages:
+            page = out.new_page(width=595, height=842)
+            page.insert_image(page.rect, pixmap=src[i].get_pixmap(dpi=100))
+        else:
+            out.insert_pdf(src, from_page=i, to_page=i)
+    return out.tobytes()
+
+
+def test_what_could_not_be_read_is_never_called_clean():
+    rows, opening = account()
+    full = with_balances(rows, opening)
+    letter = pymupdf.open()
+    letter.new_page().insert_text((50, 80), "Dear Sir, my documents are attached.")
+    whole = [(r[0], r[1], *(x.split(".")[0] for x in r[2:])) for r in full]
+    for data in (letter.tobytes(), page_of([(r[0][:5], *r[1:]) for r in full]), page_of(whole)):
+        rep = analyze(data)
+        assert rep.action == "aa_step_up" and ids(rep.findings) == {"integrity.not_read"}
+        assert not rep.score.looks_edited and not rep.dna
+
+
+def test_a_page_that_is_only_a_picture_is_pointed_out():
+    rows, opening = account(months=4)
+    full = with_balances(rows, opening)
+    plain = page_of(full, opening=g(opening))
+    bank = aa.load(aa.dump(parse_statement(parse_pdf(plain))))
+    for n in range(len(pymupdf.open(stream=plain))):
+        rep = analyze(pages_as_pictures(plain, {n}))
+        assert rep.action == "aa_step_up" and ids(rep.findings) == {"integrity.not_read"}
+        assert rep.findings[0].page == n
+        assert aa.verify(rep, bank).bank_check == "partly read"
+
+
+def test_a_cover_or_advertisement_page_is_fine():
+    rows, opening = account(months=1)
+    full = with_balances(rows, opening)
+    closing = ([(105, "Closing Balance"), (510, full[-1][4])],)
+    src = pymupdf.open(stream=page_of(full, opening=g(opening), below=closing, per_page=60))
+    picture = src[0].get_pixmap(dpi=40)
+    for at in (0, -1):
+        doc = pymupdf.open(stream=src.tobytes())
+        page = doc.new_page(at, width=595, height=842)
+        page.insert_image(page.rect, pixmap=picture)
+        assert analyze(doc.tobytes()).action == "continue"
+
+
+def test_a_quiet_account_is_not_an_unread_one():
+    rows, opening = account()
+    full = with_balances(rows, opening)
+    nothing = page_of([], opening=g(opening), above=("No transactions in this period",))
+    for data in (nothing, page_of(full[:1], opening=g(opening)), page_of(full[:2])):
+        assert analyze(data).action == "continue"
+
+
+def test_a_payslip_whose_totals_cannot_be_read_is_questioned():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for i, line in enumerate(("Salary Slip July 2026", "Basic 30000", "Gross 47000",
+                              "Net Pay 44500")):
+        page.insert_text((50, 80 + 20 * i), line)
+    rep = analyze(doc.tobytes())
+    assert rep.kind == "payslip" and rep.action == "aa_step_up"
+    assert ids(rep.findings) == {"integrity.not_read"}
 
 
 def test_fingerprint_is_of_the_file_that_was_sent(knb):
