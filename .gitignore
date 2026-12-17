@@ -17,3 +17,6 @@ venv/
 
 # Generated benchmark output (rebuild with: python -m bench.generate --seed 7)
 bench/out/
+
+# Reviewer accounts and decision log (local only)
+var/
