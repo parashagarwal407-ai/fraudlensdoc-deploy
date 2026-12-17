@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import random
 
-import pikepdf
+import pymupdf
 import pytest
 
 from bench import batch as maker
@@ -63,9 +63,10 @@ def test_honest_agent_using_one_program_is_not_a_ring(docs, tmp_path):
     apps = []
     for i in range(5):
         path = tmp_path / f"{i}.pdf"
-        with pikepdf.open(docs["genuine"]) as pdf:
-            pdf.docinfo["/Producer"] = "HandyPDF Compress 3.1"
-            pdf.save(path)
+        with pymupdf.open(docs["genuine"]) as doc:
+            meta = {k: v for k, v in doc.metadata.items() if k not in ("format", "encryption")}
+            doc.set_metadata({**meta, "producer": "HandyPDF Compress 3.1"})
+            doc.save(path, garbage=3, deflate=True)
         rep = analyze(path, docs["model"])
         assert rep.score.wrapper_only and not rep.dna
         apps.append(Application(f"H{i}", "DSA-1", f"Employer {i}", f"D{i}", rep.risk, rep.dna,
