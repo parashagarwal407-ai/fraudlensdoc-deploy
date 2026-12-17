@@ -168,7 +168,10 @@ def _rewrite(doc, run, text: str, size: float) -> None:
 
 
 # ---------------------------------------------------------------------------- run
-def build(per_attack: int = 20) -> list[dict]:
+PER_ATTACK = 20
+
+
+def build(per_attack: int = PER_ATTACK) -> list[dict]:
     if DIR.exists():
         shutil.rmtree(DIR)
     man = [r for r in csv.DictReader(open(OUT / "manifest.csv")) if r["split"] == "test"]
@@ -264,6 +267,9 @@ def main(reuse: bool = False) -> None:
         with_aa = [r for r in rows if "aa" in r]
         caught = f"{sum(r['aa'] == 'differs' for r in with_aa)}/{len(with_aa)}" if with_aa else "-"
         lines.append(f"| {label} | {accused}/{n} | {stopped}/{n} | {caught} |")
+    perfect = sum(r["attack"] == "perfect" for r in res)
+    lines += ["", f"The perfect edit could be made on {perfect} of {PER_ATTACK} sampled "
+              "statements; the others had fewer than two salary credits and were skipped."]
     scans = [r for r in res if r["attack"] == "scan"]
     got, want = sum(r["exact"] for r in scans), sum(r["true_rows"] for r in scans)
     secs = [r["seconds"] for r in res if "scan" in r["attack"]]

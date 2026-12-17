@@ -2,7 +2,9 @@
 
     python -m bench.generate --seed 7
 
-Everything is fictional and reproducible from the seed. Output goes to bench/out/.
+Everything is fictional and reproducible from the seed: two runs give the same manifest,
+stream, model and the same text and metadata in every PDF. The PDF bytes differ between runs
+(random file IDs and encryption salts). Output goes to bench/out/.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from pathlib import Path
 
 import pymupdf
 
-from bench.banks import BANKS, render_statement
+from bench.banks import BANKS, Account, render_statement
 from bench.people import Person, make_account, make_person, render_payslip
 from bench.tamper import KITS, Kit, edit_payslip, edit_statement
 from doctrace.parse.pdf import parse_pdf
@@ -61,7 +63,7 @@ def rebuild(bank_key: str, person: Person, path: Path, kit: Kit, rng: random.Ran
                      encryption=pymupdf.PDF_ENCRYPT_NONE)
 
 
-def genuine(bank_key: str, person: Person, path: Path, rng: random.Random) -> None:
+def genuine(bank_key: str, person: Person, path: Path, rng: random.Random) -> Account:
     bank = BANKS[bank_key]
     acct = make_account(rng, bank, person, rng.choice(STARTS))
     render_statement(bank, acct, path, created=acct.end)

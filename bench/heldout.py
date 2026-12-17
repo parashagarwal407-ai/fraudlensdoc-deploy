@@ -142,6 +142,10 @@ def score() -> None:
     out.append(f"| **All** | **{f}/{n}** | **{s}/{n}** | **{loc}/{n}** | **{fa}/{nr}** |")
     out.append("\nA re-saved file that is flagged usually goes to Account Aggregator step-up: "
                "the editor's name is in the file even though nothing changed.")
+    if not n and not nr:
+        out = ["# Held-out editor results\n\nNo edited or re-saved files found under "
+               f"{DIR}/edited or {DIR}/resaved yet, so there is nothing to score. See "
+               "INSTRUCTIONS.md."]
     text = "\n".join(out) + "\n"
     (DIR / "results.md").write_text(text)
     print(text)
