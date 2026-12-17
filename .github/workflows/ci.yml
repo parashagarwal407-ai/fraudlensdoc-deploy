@@ -1,0 +1,24 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - run: pip install -r requirements.txt && pip install -e .
+      - run: ruff check .
+      - run: pytest -q
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t fraudlensdoc .
+      - name: The app starts and answers
+        run: |
+          docker run -d -p 8501:8501 --name app fraudlensdoc
+          for i in $(seq 60); do curl -fs localhost:8501/_stcore/health && exit 0; sleep 2; done
+          docker logs app; exit 1
