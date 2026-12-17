@@ -14,6 +14,10 @@ from doctrace.finding import Finding
 
 # How much one finding from each check can move the score (before its own severity).
 WEIGHTS = {
+    "bank.amount_differs": 1.0,
+    "bank.row_unknown": 1.0,
+    "bank.row_missing": 1.0,
+    "bank.balance_differs": 1.0,
     "integrity.revision_change": 1.0,
     "integrity.hidden_text": 1.0,
     "integrity.running_balance": 0.95,
@@ -29,6 +33,13 @@ WEIGHTS = {
     "integrity.reference_format": 0.7,
     "integrity.ifsc_format": 0.7,
     "integrity.digit_grouping": 0.7,
+    "integrity.reference_date": 0.8,
+    "integrity.reference_pattern": 0.7,
+    "integrity.ifsc_unknown": 0.6,
+    "integrity.income_jump": 0.5,
+    "integrity.scan_patch": 0.8,
+    "integrity.scan_origin": 1.0,
+    "integrity.scan_unread": 1.0,
     "integrity.date_order": 0.6,
     "integrity.date_period": 0.6,
     "integrity.font_copies": 0.5,
@@ -47,12 +58,21 @@ WEIGHTS = {
     "provenance.has_xmp": 0.3,
 }
 DEFAULT_WEIGHT = 0.5
+# Evidence about the file's wrapper only. Honest people cause these too: removing a password,
+# or forwarding a file through another program. On its own it's a reason to ask for a cleaner
+# copy, never to accuse, so the risk stays below the manual-review line.
+WRAPPER = {"integrity.editor_metadata", "integrity.dates", "integrity.resave",
+           "integrity.revision_unreadable", "provenance.producer", "provenance.creator",
+           "provenance.encryption", "provenance.pdf_version", "provenance.xref_stream",
+           "provenance.has_xmp"}
+WRAPPER_CAP = 0.5
 
 
 @dataclass
 class Score:
     risk: float
     reasons: list[tuple[Finding, float]]  # finding and its share of the risk, largest first
+    wrapper_only: bool = False  # only the file's wrapper differs; nothing in its content does
 
 
 def combine(findings: list[Finding]) -> Score:
@@ -68,6 +88,10 @@ def combine(findings: list[Finding]) -> Score:
         keep *= 1 - p
         parts.append((f, p))
     risk = 1 - keep
+    told = {f.check_id for f in best.values() if f.severity >= 0.2}
+    wrapper_only = bool(told) and told <= WRAPPER
+    if wrapper_only:
+        risk = min(risk, WRAPPER_CAP)
     total = sum(p for _, p in parts) or 1.0
     reasons = sorted(((f, risk * p / total) for f, p in parts), key=lambda x: -x[1])
-    return Score(round(risk, 3), reasons)
+    return Score(round(risk, 3), reasons, wrapper_only)
