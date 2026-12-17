@@ -57,6 +57,8 @@ class ParsedDoc:
     xref_stream: bool = False
     object_count: int = 0
     password_used: str | None = None
+    ocr: bool = False  # words were read from page images, so fonts and write order are unknown
+    tilt: dict[int, float] = field(default_factory=dict)  # slope removed from each scanned page
 
     @property
     def has_text(self) -> bool:
@@ -65,6 +67,11 @@ class ParsedDoc:
     @property
     def revisions(self) -> int:
         return max(1, len(self.eof_offsets))
+
+    def printed(self, page: int, box: Rect) -> Rect:
+        """Where a box sits on the page as printed, before a scan's tilt was removed."""
+        d = self.tilt.get(page, 0.0) * (box[0] + box[2]) / 2
+        return box[0], box[1] + d, box[2], box[3] + d
 
     def text(self) -> str:
         return "\n".join(" ".join(w.text for w in page) for page in self.words)
@@ -143,6 +150,12 @@ def parse_pdf(
         name = name or Path(source).name
     else:
         data = source
+    if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":  # a photo or screenshot
+        try:
+            with pymupdf.open(stream=data) as img:
+                data = img.convert_to_pdf()
+        except Exception as exc:  # noqa: BLE001 - reported below as a file that can't open
+            log.info("cannot read image: %s", type(exc).__name__)
     pd = ParsedDoc(name=name or "upload.pdf", data=data)
     pd.eof_offsets = _eof_offsets(data)
     pd.xref_stream = bool(re.search(rb"/Type\s*/XRef", data))

@@ -239,6 +239,8 @@ def rewritten_rows(pd: ParsedDoc, st: Statement | None) -> list[Finding]:
 
 
 def run(pd: ParsedDoc, st: Statement | None) -> list[Finding]:
+    if pd.ocr:  # only the file's details mean anything; the words came from OCR
+        return editor_metadata(pd) + dates(pd)
     return (revisions(pd) + editor_metadata(pd) + dates(pd) + font_copies(pd)
             + hidden_text(pd, st) + typography(st) + late_text(pd, st)
             + rewritten_rows(pd, st))

@@ -48,6 +48,7 @@ class Txn:
     row_bbox: Rect | None = None
     amount_words: list[Word] = field(default_factory=list)
     balance_word: Word | None = None
+    gap_before: bool = False  # a scanned row just above this one couldn't be read
     unsigned: float | None = None  # amount whose column doesn't say debit or credit
 
 
