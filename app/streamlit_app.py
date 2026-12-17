@@ -120,7 +120,7 @@ def stream_apps() -> list[Application]:
     stream, analysis = load_stream()
     return [Application(a["app_id"], a["dsa"], a["employer"], a["device"],
                         analysis[a["doc"]]["risk"], set(analysis[a["doc"]]["dna"]),
-                        analysis[a["doc"]].get("wrapper_only", False))
+                        analysis[a["doc"]].get("doubt_only", False))
             for a in stream]
 
 
@@ -184,6 +184,9 @@ def show_report(rep: Report, key: str) -> None:
                 unsafe_allow_html=True)
     c4.metric("Checked in", f"{rep.seconds:.2f}s")
     st.caption(EXPLAIN[rep.action] + " The reviewer decides; nothing is rejected automatically.")
+    missed = [f for f in rep.findings if f.check_id == "integrity.not_read"]
+    if missed and not rep.bank_check:
+        st.warning("**Not everything here could be checked.** " + markdown_safe(missed[0].message))
     if rep.bank_check == "matches":
         st.success("Every transaction matches the bank's own record. That settles the doubts "
                    "about the transactions. Check the name and account number too.")
@@ -336,7 +339,7 @@ def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> 
     device = c3.text_input("Device ID", d.get("device", ""), key=f"dev_{key}")
     new = Application("THIS-UPLOAD", dsa.strip() or "(new agent)",
                       employer.strip() or "(new employer)", device.strip() or "(new device)",
-                      rep.risk, set(rep.dna), rep.score.wrapper_only)
+                      rep.risk, set(rep.dna), not rep.score.looks_edited)
     group, links = place(new, apps)
     if not links:
         st.success("No links to earlier applications: no shared forgery kit, device or "
@@ -357,6 +360,13 @@ def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> 
             + ".")
     if group is None:
         return text
+    if new.app_id in group.loose:
+        note = (f"This application shares only one thing with a group of {group.size} (ring score "
+                f"{group.score:.2f}), and its own document doesn't look edited. That isn't enough "
+                "to count it as part of the group, so the suggested action stays the same.")
+        st.info(note)
+        st.plotly_chart(group_figure(group, [*apps, new]), width="stretch", key=f"fig_{key}")
+        return f"{text} {note}"
     before, after = route(rep.risk), route(rep.risk, group.score)
     line = (f"Together they form a group of **{group.size}** with ring score "
             f"**{group.score:.2f}**: {explain(group)}")
@@ -681,6 +691,7 @@ def batch_rings() -> None:
     rings = [c for c in groups if c.score >= RING_HOLD]
     mine = {a.app_id for a in apps}
     in_ring = {m: c for c in rings for m in c.members if m in mine}
+    beside = {m: c for c in rings for m in c.loose if m in mine}
     alone = sum(route(a.risk) == "continue" for a in apps if a.app_id in in_ring)
 
     st.subheader("Result")
@@ -690,6 +701,10 @@ def batch_rings() -> None:
         st.error(f"**{found}**, with {len(in_ring)} of your {len(apps)} applications."
                  + (f" {alone} of them looked clean when checked alone." if alone else "")
                  + (f" It also reaches {others} earlier applications." if others else ""))
+        if beside:
+            st.info(f"{len(beside)} more of your applications share only one thing with a "
+                    "suspected ring, such as a phone, and their documents don't look edited. They "
+                    "aren't counted in it, and their suggested action stays the same.")
     elif len(apps) < 2:
         st.info("One application can't form a ring. Add more, or compare with the earlier ones.")
     else:
@@ -710,10 +725,11 @@ def batch_rings() -> None:
                                        else f"{ICONS[own]} {LABELS[own]}"),
                      "Suggested action": ("⚪ Not checked" if skipped and not c
                                           else f"{ICONS[final]} {LABELS[final]}"),
-                     "Ring": f"Group {c.cid}" if c else "",
+                     "Ring": f"Group {c.cid}" if c else "1 link only" if a.app_id in beside else "",
                      **({"Answer key": answers.get(a.app_id, "")} if use_sample else {}),
                      "Loan agent": a.dsa, "Employer": a.employer, "Device ID": a.device})
-    df = pd.DataFrame(sorted(rows, key=lambda r: (r["Ring"] == "", -(r["Document risk"] or 0))))
+    df = pd.DataFrame(sorted(rows, key=lambda r: (not r["Ring"].startswith("Group"), not r["Ring"],
+                                                  -(r["Document risk"] or 0))))
     st.dataframe(df, hide_index=True, width="stretch", height=min(560, 38 + 35 * len(df)),
                  column_config={"Document risk": RISK_BAR})
     st.download_button("Download results (CSV)", to_csv_bytes(df), "batch-results.csv", "text/csv")
@@ -761,7 +777,7 @@ def stream_rings() -> None:
 def group_figure(c, apps: list[Application]) -> go.Figure:
     by_id = {a.app_id: a for a in apps}
     h = nx.Graph()
-    for m in c.members:
+    for m in [*c.members, *c.loose]:
         a = by_id[m]
         h.add_node(m, kind="app", action=route(a.risk))
         shared = [("Agent", a.dsa), ("Device", a.device), ("Employer", a.employer),
@@ -785,9 +801,13 @@ def group_figure(c, apps: list[Application]) -> go.Figure:
     fig.add_trace(go.Scatter(
         x=[pos[n][0] for n in apps_n], y=[pos[n][1] for n in apps_n], mode="markers+text",
         text=apps_n, textposition="bottom center",
-        marker={"size": 18, "color": [COLOURS[h.nodes[n]["action"]] for n in apps_n]},
-        hovertext=[f"{n}: {LABELS[h.nodes[n]['action']]} (document risk "
-                   f"{by_id[n].risk:.2f})" for n in apps_n], hoverinfo="text", name="Applications"))
+        marker={"size": 18, "color": [COLOURS[h.nodes[n]["action"]] for n in apps_n],
+                # hollow: only one link to the group, so not counted in it
+                "symbol": ["circle-open" if n in c.loose else "circle" for n in apps_n],
+                "line": {"width": 3}},
+        hovertext=[f"{n}: {LABELS[h.nodes[n]['action']]} (document risk {by_id[n].risk:.2f})"
+                   + (", one link only: not counted in the group" if n in c.loose else "")
+                   for n in apps_n], hoverinfo="text", name="Applications"))
     fig.add_trace(go.Scatter(
         x=[pos[n][0] for n in ents], y=[pos[n][1] for n in ents], mode="markers+text",
         text=ents, textposition="top center", marker={"size": 12, "symbol": "diamond",

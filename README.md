@@ -119,6 +119,13 @@ The graph can help identify:
 
 A relationship is a lead for human review, not proof of fraudulent coordination.
 
+Two rules keep honest people out of a ring they only brushed against:
+
+- A phone named by more than 8 applicants (a cyber cafe, a shop or an agent's office) doesn't link honest customers. It links two applications only if both documents look edited, or if something else links them too.
+- A clean application tied to a group by a single link, such as a cousin's phone, is shown beside the group but not counted in it.
+
+In a simulated case, a ring of 5 shared a phone with 25 honest cafe customers. Before these rules the whole ring was missed (0 of 5). Now all 5 are found and none of the 25 is pulled in. The price: a ring member with a clean document and a single link to the ring is shown to the reviewer, but not held.
+
 A file that was only re-saved by another program carries no Forgery DNA. Before this rule, eight honest fictional files that one agent had passed through the same program scored 0.55 as a group, above the 0.5 hold line. They are now not linked at all, and the simulated ring results below did not change.
 
 ---
@@ -133,6 +140,7 @@ A file that was only re-saved by another program carries no Forgery DNA. Before 
 - Writing-order analysis.
 - Incremental revision inspection.
 - Document structure analysis.
+- Nothing unread passes as clean: if a table, a page or a payslip's totals can't be read, the app says so and asks for the bank's copy.
 - Scans and photos: offline OCR rechecks every sum, which is what catches a number painted onto a scan. A number typed over a scan in a PDF editor can also be spotted by its missing paper grain.
 
 ### Financial Consistency Checks
