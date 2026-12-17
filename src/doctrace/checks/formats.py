@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
+import json
 import re
 from collections import Counter
+from functools import lru_cache
+from pathlib import Path
 
 from doctrace.finding import Finding
 from doctrace.money import grouping_style
@@ -22,6 +26,32 @@ REFERENCES = [
 ]
 
 
+REGISTRY = Path(__file__).parents[1] / "data" / "ifsc.json.gz"
+
+
+@lru_cache(maxsize=1)
+def _registry() -> dict[str, set[str]]:
+    """Every branch code per bank, from Razorpay's open IFSC list (MIT licence)."""
+    raw = json.loads(gzip.decompress(REGISTRY.read_bytes()))
+    return {bank: {str(b).zfill(6) for b in branches} for bank, branches in raw.items()}
+
+
+def ifsc_exists(code: str) -> bool:
+    return code[5:] in _registry().get(code[:4], set())
+
+
+def ifsc_registry(st: Statement, known_prefixes: frozenset[str] = frozenset()) -> list[Finding]:
+    """The account's own IFSC should be a real branch. `known_prefixes` are banks already
+    modelled on this machine (the fictional test banks), which aren't in the public list."""
+    for code in st.ifsc_labelled:
+        if IFSC_FULL.match(code) and code[:4] not in known_prefixes and not ifsc_exists(code):
+            return [Finding("integrity.ifsc_unknown", "integrity", 0.5,
+                            f"The IFSC code '{code}' isn't in the public list of bank branches. "
+                            "It may be invented, or a branch opened after the list was made.",
+                            evidence={"ifsc": code})]
+    return []
+
+
 def ifsc(st: Statement) -> list[Finding]:
     # a code always has digits; a label followed by a plain word is just layout
     codes = [c for c in st.ifsc_labelled if any(ch.isdigit() for ch in c)]
@@ -33,14 +63,16 @@ def ifsc(st: Statement) -> list[Finding]:
                     "then 6 letters or digits).", evidence={"ifsc": bad[0]})]
 
 
-def references(st: Statement) -> list[Finding]:
+def references(st: Statement, ocr: bool = False) -> list[Finding]:
     bad = []
+    total = 0
     for t in st.txns:
         for name, pattern, rule, desc in REFERENCES:
             m = pattern.search(t.narration)
+            total += bool(m)
             if m and not rule.match(m.group(1)):
                 bad.append((t, name, m.group(1), desc))
-    if not bad:
+    if not bad or (ocr and len(bad) < 0.2 * total):  # a few misread digits prove nothing
         return []
     t, name, ref, desc = bad[0]
     sev = 0.6 if len(bad) >= 2 else 0.3
@@ -92,7 +124,11 @@ def grouping(st: Statement) -> list[Finding]:
                     {"value": w.text, "usual": common})]
 
 
-def run(st: Statement) -> list[Finding]:
+def run(st: Statement, known_prefixes: frozenset[str] = frozenset(), ocr: bool = False
+        ) -> list[Finding]:
     if not st.txns and not st.ifsc_labelled:
         return []
-    return ifsc(st) + references(st) + date_order(st) + grouping(st)
+    if ocr:  # dates, codes and separators can be misread, so only a clear pattern counts
+        return references(st, ocr=True)
+    return (ifsc(st) + ifsc_registry(st, known_prefixes) + references(st) + date_order(st)
+            + grouping(st))

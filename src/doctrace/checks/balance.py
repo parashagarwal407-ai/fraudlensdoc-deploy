@@ -22,9 +22,11 @@ def run(st: Statement) -> list[Finding]:
     breaks = []
     prev = st.opening_balance
     for t in st.txns:
-        if t.balance is None:
+        if t.balance is None:  # no balance printed (or read) here: carry this row's amount on
+            if prev is not None:
+                prev = round(prev - (t.debit or 0) + (t.credit or 0), 2)
             continue
-        if prev is not None and (t.debit is not None or t.credit is not None):
+        if prev is not None and not t.gap_before and (t.debit is not None or t.credit is not None):
             expected = round(prev - (t.debit or 0) + (t.credit or 0), 2)
             if abs(expected - t.balance) > TOLERANCE:
                 breaks.append((t, prev, expected))

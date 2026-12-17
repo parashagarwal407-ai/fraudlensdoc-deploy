@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-Layer = Literal["integrity", "provenance", "ring"]
+Layer = Literal["integrity", "provenance", "ring", "bank"]
 
 
 @dataclass(frozen=True)
