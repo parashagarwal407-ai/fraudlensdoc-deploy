@@ -23,7 +23,7 @@ from doctrace.rings.graph import Application, build_graph, explain, score_cluste
 from doctrace.router import RING_HOLD, route
 
 OUT = Path("bench/out")
-BENCH = "FraudLensDoc-Bench v0.1 (fictional banks, generated, seed 7)"
+BENCH = "FraudLensDoc-Bench v0.2 (fictional banks, generated, seed 7)"
 STREAM = "Simulated application stream (fictional, seed 7)"
 METADATA_ONLY = {"integrity.editor_metadata", "integrity.dates", "provenance.producer",
                  "provenance.creator"}

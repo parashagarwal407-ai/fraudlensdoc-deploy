@@ -55,7 +55,7 @@ def lone_kit(rng: random.Random) -> Kit:
 def rebuild(bank_key: str, person: Person, path: Path, kit: Kit, rng: random.Random) -> None:
     bank = BANKS[bank_key]
     acct = make_account(rng, bank, person, rng.choice(STARTS), sloppy_refs=kit.name in
-                        ("stmtmaker", "ring-c"))
+                        ("stmtmaker", "ring-c"), dated_refs=False)
     render_statement(bank, acct, path, created=acct.end, producer=kit.producer, creator="",
                      font=kit.font, page_size=(612, 792) if kit.name == "stmtmaker" else None,
                      encryption=pymupdf.PDF_ENCRYPT_NONE)

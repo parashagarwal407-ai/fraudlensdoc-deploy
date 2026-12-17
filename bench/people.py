@@ -61,9 +61,20 @@ def _ref(rng: random.Random, n: int) -> str:
     return "".join(str(rng.randint(0, 9)) for _ in range(n))
 
 
+def _rrn(raw: str, day: date, dated: bool) -> str:
+    """A UPI/IMPS reference. Genuine ones often start with the date (last digit of the year,
+    then the day of the year); the rest are running numbers, as since 2024 in real life."""
+    if not dated or len(raw) != 12 or int(raw[4]) >= 6:
+        return raw
+    return f"{day.year % 10}{day.timetuple().tm_yday:03d}{raw[4:]}"
+
+
 def make_account(rng: random.Random, bank: BankProfile, person: Person, start: date,
-                 months: int = 3, sloppy_refs: bool = False) -> Account:
-    """Three months of plausible transactions; salary credit equals the payslip's net pay."""
+                 months: int = 3, sloppy_refs: bool = False, dated_refs: bool = True) -> Account:
+    """Three months of plausible transactions; salary credit equals the payslip's net pay.
+
+    `dated_refs=False` is a forger who doesn't know that references contain dates.
+    """
     acct = Account(
         holder=person.name.upper(), number=f"9{_ref(rng, 11)}", ifsc=ifsc_for(bank, rng),
         branch=f"{rng.choice(CITIES)} Main", start=start,
@@ -76,9 +87,12 @@ def make_account(rng: random.Random, bank: BankProfile, person: Person, start: d
     employer = person.employer[0].upper()
     for m in range(months):
         month_start = (start.replace(day=1) + timedelta(days=31 * m)).replace(day=1)
-        utr = f"{rng.choice(['XKNB', 'XSHB', 'XNFB'])}N{_ref(rng, 11 if not sloppy_refs else 9)}"
-        events.append((month_start + timedelta(days=rng.randint(0, 2)),
-                       f"NEFT/{utr}/{employer[:18]}/SALARY", utr[-8:], None, net))
+        sender, digits = rng.choice(["XKNB", "XSHB", "XNFB"]), _ref(rng, 11 if not sloppy_refs
+                                                                    else 9)
+        payday = month_start + timedelta(days=rng.randint(0, 2))
+        stamp = f"5{payday:%Y%m%d}{digits[-8:]}" if dated_refs and not sloppy_refs else digits
+        utr = f"{sender}N{stamp}"
+        events.append((payday, f"NEFT/{utr}/{employer[:11]}/SALARY", utr[-8:], None, net))
         events.append((month_start + timedelta(days=rng.randint(3, 6)),
                        f"ACH/DR/{rng.choice(LENDERS)}/EMI", _ref(rng, 6),
                        float(rng.randrange(3000, 15000, 100)), None))
@@ -86,13 +100,13 @@ def make_account(rng: random.Random, bank: BankProfile, person: Person, start: d
             day = month_start + timedelta(days=rng.randint(0, 27))
             kind = rng.random()
             if kind < 0.62:
-                ref = _ref(rng, ref_len)
+                ref = _rrn(_ref(rng, ref_len), day, dated_refs)
                 merchant = rng.choice(MERCHANTS)
                 events.append((day, f"UPI/DR/{ref}/{merchant}/{merchant[:4].lower()}@xpay",
                                ref[-6:], float(rng.randrange(40, 4000)) + rng.choice([0, .5]),
                                None))
             elif kind < 0.72:
-                ref = _ref(rng, ref_len)
+                ref = _rrn(_ref(rng, ref_len), day, dated_refs)
                 events.append((day, f"UPI/CR/{ref}/{rng.choice(FIRST).upper()}/friend@xpay",
                                ref[-6:], None, float(rng.randrange(100, 5000))))
             elif kind < 0.82:
@@ -102,7 +116,7 @@ def make_account(rng: random.Random, bank: BankProfile, person: Person, start: d
                 events.append((day, f"POS/{rng.choice(MERCHANTS)}/{rng.choice(CITIES).upper()}",
                                _ref(rng, 6), float(rng.randrange(150, 6000)), None))
             else:
-                ref = _ref(rng, ref_len)
+                ref = _rrn(_ref(rng, ref_len), day, dated_refs)
                 events.append((day, f"IMPS/P2A/{ref}/{rng.choice(FIRST).upper()}", ref[-6:],
                                float(rng.randrange(500, 8000)), None))
     events.sort(key=lambda e: e[0])
