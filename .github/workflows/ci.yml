@@ -5,17 +5,21 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with: {python-version: "3.11", cache: pip}
+      # the same system libraries as packages.txt and the Dockerfile (OpenCV, used by the OCR)
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - run: pip install -r requirements.txt && pip install -e .
       - run: ruff check .
       - run: pytest -q
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: docker build -t fraudlensdoc .
       - name: The app starts and answers
         run: |
