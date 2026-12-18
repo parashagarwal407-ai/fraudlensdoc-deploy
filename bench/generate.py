@@ -149,11 +149,11 @@ def main(seed: int = 7, per_bank: int = 40, stream_genuine: int = 300) -> None:
 
     # 6. simulated application stream
     apps = simulate_stream(rng, manifest, person, stream_genuine)
-    with open(OUT / "manifest.csv", "w", newline="") as fh:
+    with open(OUT / "manifest.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(manifest[0]))
         w.writeheader()
         w.writerows(manifest)
-    with open(OUT / "stream.csv", "w", newline="") as fh:
+    with open(OUT / "stream.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=list(apps[0]))
         w.writeheader()
         w.writerows(apps)

@@ -4,6 +4,7 @@ turn a download into a formula or inject markup into the page."""
 from __future__ import annotations
 
 import csv
+import os
 import random
 import subprocess
 import sys
@@ -117,8 +118,21 @@ def _sign_in_page(accounts: Path) -> AppTest:
     return AppTest.from_string(script, default_timeout=30)
 
 
-def test_sign_in_keeps_reviewer_interface_closed_without_account_file(tmp_path):
+def test_without_an_account_file_the_app_is_an_open_demo(tmp_path):
     at = _sign_in_page(tmp_path / "missing.json")
+    at.session_state["user"] = "asha"  # signed in before the accounts were removed
+    at.session_state["role"] = "lead"
+    at.run()
+    assert not at.exception and not at.error
+    assert any("Reviewer interface available" in item.value for item in at.success)
+    assert "user" not in at.session_state and "role" not in at.session_state
+
+
+@pytest.mark.parametrize("stored", ["{}", "not json", "[]", '{"asha": {"role": "lead"}}'])
+def test_an_empty_or_damaged_account_file_keeps_the_app_closed(tmp_path, stored):
+    path = tmp_path / "accounts.json"
+    path.write_text(stored, encoding="utf-8")
+    at = _sign_in_page(path)
     at.session_state["user"] = "asha"
     at.session_state["role"] = "lead"
     at.run()
@@ -126,6 +140,19 @@ def test_sign_in_keeps_reviewer_interface_closed_without_account_file(tmp_path):
     assert any("Reviewer access is unavailable" in item.value for item in at.error)
     assert not at.success
     assert "user" not in at.session_state and "role" not in at.session_state
+
+
+def test_a_removed_account_is_signed_out(tmp_path):
+    from doctrace.security.auth import Accounts
+
+    path = tmp_path / "accounts.json"
+    Accounts(path).add("asha", "a long password")
+    Accounts(path).add("ravi", "another long password")
+    at = _sign_in_page(path)
+    at.session_state["user"] = "ghost"
+    at.session_state["role"] = "lead"
+    at.run()
+    assert not at.success and "user" not in at.session_state
 
 
 def test_sign_in_accepts_a_session_for_a_valid_provisioned_account(tmp_path):
@@ -152,6 +179,7 @@ def test_demo_generation_timeout_is_reported_without_traceback(tmp_path, monkeyp
     (out / "manifest.csv").write_text("demo\n", encoding="utf-8")
     script = (
         "import subprocess\n"
+        "import os\n"
         "import sys\n"
         "from pathlib import Path\n"
         "import streamlit as st\n"
@@ -170,7 +198,8 @@ def test_demo_generation_timeout_is_reported_without_traceback(tmp_path, monkeyp
     at = AppTest.from_string(script, default_timeout=30).run()
     assert not at.exception
     assert any("Demo data could not be prepared" in item.value for item in at.error)
-    assert calls[0][0][0] == str(Path(sys.executable).resolve())
+    assert calls[0][0][0] == sys.executable  # resolving it can leave the virtual environment
+    assert str(root / "src") in calls[0][1]["env"]["PYTHONPATH"].split(os.pathsep)
     assert calls[0][1]["timeout"] == 900
 
 

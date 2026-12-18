@@ -69,8 +69,8 @@ def ids(r: dict) -> set[str]:
 
 def main() -> None:
     t0 = time.time()
-    manifest = list(csv.DictReader(open(OUT / "manifest.csv")))
-    stream = list(csv.DictReader(open(OUT / "stream.csv")))
+    manifest = list(csv.DictReader(open(OUT / "manifest.csv", encoding="utf-8")))
+    stream = list(csv.DictReader(open(OUT / "stream.csv", encoding="utf-8")))
     test = [r for r in manifest if r["split"] == "test"]
     jobs = [(r["file"], r["pair"] if r["set"].startswith("payslip") else "") for r in test]
     jobs += [(a["doc"], "") for a in stream if a["doc"] not in {j[0] for j in jobs}]
@@ -177,8 +177,8 @@ def main() -> None:
         out(f"- #{c.cid} score {c.score:.2f}: {explain(c)} [simulated truth: {truth_note}]")
     out(f"\nEvaluation took {time.time() - t0:.0f}s.")
 
-    (OUT / "results.md").write_text("\n".join(lines) + "\n")
-    (OUT / "analysis.json").write_text(json.dumps(res))
+    (OUT / "results.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (OUT / "analysis.json").write_text(json.dumps(res), encoding="utf-8")
 
 
 if __name__ == "__main__":

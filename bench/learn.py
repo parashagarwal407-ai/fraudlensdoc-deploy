@@ -86,7 +86,7 @@ def build() -> list[tuple[str, str, int]]:
         render_statement(BANKS[key], acct, path, created=acct.end)
         out.append((str(path), "clone", 1))
     # harmless re-saves of the benchmark's own test files, only for counting false alarms
-    man = csv.DictReader(open(OUT / "manifest.csv"))
+    man = csv.DictReader(open(OUT / "manifest.csv", encoding="utf-8"))
     for i, r in enumerate(r for r in man if r["set"] == "genuine" and r["split"] == "test"):
         path = DIR / "test-resaved" / r["bank"] / f"{i:03d}.pdf"
         out.append((str(OUT / r["file"]), "test-genuine", 0))
@@ -144,7 +144,7 @@ def main() -> None:
     final.save_model(str(learned.MODEL))
     text = "\n".join(lines) + "\n"
     print(text)
-    (OUT / "learned.md").write_text(text)
+    (OUT / "learned.md").write_text(text, encoding="utf-8")
 
 
 if __name__ == "__main__":

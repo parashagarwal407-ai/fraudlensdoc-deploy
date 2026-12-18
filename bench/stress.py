@@ -174,7 +174,8 @@ PER_ATTACK = 20
 def build(per_attack: int = PER_ATTACK) -> list[dict]:
     if DIR.exists():
         shutil.rmtree(DIR)
-    man = [r for r in csv.DictReader(open(OUT / "manifest.csv")) if r["split"] == "test"]
+    with open(OUT / "manifest.csv", encoding="utf-8") as fh:
+        man = [r for r in csv.DictReader(fh) if r["split"] == "test"]
     genuine = [r for r in man if r["set"] == "genuine"]
     edited = [r for r in man if r["set"] == "edited"]
     rng = random.Random(77)
@@ -237,7 +238,7 @@ def check(case: dict) -> dict:
 def main(reuse: bool = False) -> None:
     t0 = time.time()
     if reuse:
-        with open(OUT / "stress.csv") as fh:
+        with open(OUT / "stress.csv", encoding="utf-8") as fh:
             cases = [{k: r[k] for k in ("attack", "file", "truth")} for r in csv.DictReader(fh)]
     else:
         cases = build()
@@ -280,8 +281,8 @@ def main(reuse: bool = False) -> None:
               "", f"The stress test took {time.time() - t0:.0f}s."]
     text = "\n".join(lines) + "\n"
     print(text)
-    (OUT / "stress.md").write_text(text)
-    with open(OUT / "stress.csv", "w", newline="") as fh:
+    (OUT / "stress.md").write_text(text, encoding="utf-8")
+    with open(OUT / "stress.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, ["attack", "file", "truth", "action", "risk", "seconds", "rows",
                                 "true_rows", "exact", "aa", "checks"])
         w.writeheader()

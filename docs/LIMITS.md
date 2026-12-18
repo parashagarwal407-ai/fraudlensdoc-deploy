@@ -43,3 +43,8 @@ On our own 10 genuine statements, all 166 long NEFT references contained their o
 ## 6. Fewer false accusations means some forgeries only get a question
 
 Removing a password, or forwarding a file through another program, changes the file's wrapper just as an editor does. If only the wrapper differs, the strongest outcome is now "ask for an AA copy". A forger who changes content and leaves only wrapper traces gets that same question, not an accusation.
+
+## 7. One computer can't fully protect its own records
+
+Sign-in, the decision log and its checkpoint all live on the computer that runs the app. Someone who can change files there can delete the account file, which reopens the app as an open demo, or rewrite both the log and its checkpoint.
+**What we do instead.** A missing account file opens the demo, so a fresh install or a judge's copy works at once; an account file that is empty or damaged keeps the app closed. The log shows a changed entry, the checkpoint shows removed or rebuilt entries, and new decisions pause when entries the checkpoint covers were changed. Signed checkpoints kept on another system would close the gap; that is future work.

@@ -33,7 +33,8 @@ def passwords() -> list[str]:
     f = DATA / "passwords.txt"
     if not f.exists():
         return []
-    return [x.strip() for x in f.read_text().splitlines() if x.strip() and not x.startswith("#")]
+    lines = f.read_text(encoding="utf-8").splitlines()
+    return [x.strip() for x in lines if x.strip() and not x.startswith("#")]
 
 
 def main() -> None:

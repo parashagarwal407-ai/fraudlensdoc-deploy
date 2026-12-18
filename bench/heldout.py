@@ -33,7 +33,7 @@ DATA = "FraudLensDoc-Bench held-out editors (fictional banks, edited by hand out
 
 
 def editors() -> list[str]:
-    cfg = tomllib.loads(Path("bench/config.toml").read_text())
+    cfg = tomllib.loads(Path("bench/config.toml").read_text(encoding="utf-8"))
     return cfg["held_out_editors"]["names"]
 
 
@@ -64,11 +64,11 @@ def prepare() -> None:
                 "date": f"{pick.date:%d-%m-%Y}", "old": pick.amount_text,
                 "new": group_indian(new) if style else f"{new:.2f}",
             })
-    with open(DIR / "answer_sheet.csv", "w", newline="") as f:
+    with open(DIR / "answer_sheet.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(sheet[0]))
         w.writeheader()
         w.writerows(sheet)
-    (DIR / "INSTRUCTIONS.md").write_text(instructions(sheet))
+    (DIR / "INSTRUCTIONS.md").write_text(instructions(sheet), encoding="utf-8")
     print(f"Wrote {len(sheet)} fictional statements, the answer sheet and INSTRUCTIONS.md "
           f"to {DIR}/")
 
@@ -112,7 +112,7 @@ def instructions(sheet: list[dict]) -> str:
 
 def score() -> None:
     model = ProvenanceModel.load(Path("bench/out/model.json"))
-    sheet = {r["file"]: r for r in csv.DictReader(open(DIR / "answer_sheet.csv"))}
+    sheet = {r["file"]: r for r in csv.DictReader(open(DIR / "answer_sheet.csv", encoding="utf-8"))}
     out = [f"# Held-out editor results\n\nData: {DATA}. Provenance model trained on the "
            "benchmark's training split only.\n",
            "| Editor | Edited: flagged | Edited: hold or review | Edited: located | "
@@ -147,7 +147,7 @@ def score() -> None:
                f"{DIR}/edited or {DIR}/resaved yet, so there is nothing to score. See "
                "INSTRUCTIONS.md."]
     text = "\n".join(out) + "\n"
-    (DIR / "results.md").write_text(text)
+    (DIR / "results.md").write_text(text, encoding="utf-8")
     print(text)
 
 

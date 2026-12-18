@@ -12,6 +12,7 @@ import contextlib
 import csv
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -101,7 +102,12 @@ def ensure_demo_data() -> None:
 
     with st.spinner("First start: generating the fictional-bank demo data (about 2 minutes)…"):
         # Separate processes: the benchmark uses a process pool, which can't start inside Streamlit.
-        python = str(Path(sys.executable).resolve())
+        # sys.executable as it is: resolving the link can leave the virtual environment, and its
+        # packages with it. A cloud host may not install this project as a package, so the
+        # processes are also told where its code is (found by Parash on the hosted app).
+        python = sys.executable
+        code = [str(ROOT / "src"), str(ROOT), os.environ.get("PYTHONPATH", "")]
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, code))}
         try:
             if not (OUT / "manifest.csv").exists():
                 subprocess.run(
@@ -109,9 +115,10 @@ def ensure_demo_data() -> None:
                     cwd=ROOT,
                     check=True,
                     timeout=900,
+                    env=env,
                 )
             subprocess.run(
-                [python, "-m", "bench.evaluate"], cwd=ROOT, check=True, timeout=900
+                [python, "-m", "bench.evaluate"], cwd=ROOT, check=True, timeout=900, env=env
             )
         except (OSError, subprocess.SubprocessError):
             st.error("Demo data could not be prepared. Check the application installation and "
@@ -158,17 +165,17 @@ def bank_names() -> dict[str, str]:
 
 @st.cache_data
 def load_manifest() -> list[dict]:
-    return list(csv.DictReader(open(OUT / "manifest.csv")))
+    return list(csv.DictReader(open(OUT / "manifest.csv", encoding="utf-8")))
 
 
 @st.cache_data
 def load_stream() -> tuple[list[dict], dict]:
-    stream = list(csv.DictReader(open(OUT / "stream.csv")))
+    stream = list(csv.DictReader(open(OUT / "stream.csv", encoding="utf-8")))
     analysis_path = OUT / "analysis.json"
     if not analysis_path.exists():
         from bench import evaluate
         evaluate.main()
-    return stream, json.loads(analysis_path.read_text())
+    return stream, json.loads(analysis_path.read_text(encoding="utf-8"))
 
 
 def badge(action: str, big: bool = True) -> str:
@@ -619,7 +626,7 @@ def sample_batch() -> tuple[list[tuple[str, bytes]], bytes, dict[str, str]]:
     if not (maker.DIR / "answers.csv").exists():
         maker.build()
     answers = {r["application"]: maker.STORIES[r["story"]]
-               for r in csv.DictReader(open(maker.DIR / "answers.csv"))}
+               for r in csv.DictReader(open(maker.DIR / "answers.csv", encoding="utf-8"))}
     return [(f.name, f.read_bytes()) for f in maker.files()], maker.as_zip(), answers
 
 
@@ -884,7 +891,8 @@ def page_results() -> None:
     shown = False
     for name in ("results.md", "stress.md", "learned.md"):
         if (OUT / name).exists():
-            text = re.sub(r"^## ", "#### ", (OUT / name).read_text(), flags=re.MULTILINE)
+            text = (OUT / name).read_text(encoding="utf-8")
+            text = re.sub(r"^## ", "#### ", text, flags=re.MULTILINE)
             st.markdown(re.sub(r"^# ", "### ", text, flags=re.MULTILINE))
             shown = True
     if not shown:
@@ -919,8 +927,9 @@ def page_log() -> None:
                        f"{LOG.head[:16]}")
     covered = LOG.checkpoint_entries
     if checkpoint and covered is not None and covered < len(rows):
-        st.caption(f"The checkpoint covers entries 1 to {covered}. It catches up with the next "
-                   "decision.")
+        st.caption(f"The checkpoint covers entries 1 to {covered}. "
+                   + ("It moves on once the damaged entry is dealt with." if broken
+                      else "It catches up with the next decision."))
     if checkpoint is None:
         st.warning("No checkpoint yet, so removing the newest entries wouldn't show.")
         may_start = not ACCOUNTS.exists() or st.session_state.get("role") == "lead"
@@ -949,7 +958,17 @@ def page_log() -> None:
 
 
 def sign_in() -> bool:
-    """True when the visitor may use the app."""
+    """True when the visitor may use the app.
+
+    With no account file the app is an open demo, as on a fresh install or a judge's copy of
+    the repository; adding the first account turns sign-in on. An account file that exists but
+    is empty or damaged keeps the app closed. Someone who can delete the file can reopen the
+    demo, but they could also change the decision log, so that is a limit of running on one
+    computer (docs/LIMITS.md)."""
+    if not ACCOUNTS.exists():
+        st.session_state.pop("user", None)  # signed in before the accounts were removed
+        st.session_state.pop("role", None)
+        return True
     try:
         accounts = Accounts.require_provisioned(ACCOUNTS)
     except (OSError, ValueError):
@@ -1005,6 +1024,8 @@ if sign_in():
         st.caption("Was the file edited? Did the bank really make it? Is it part of a ring?")
         if st.session_state.get("user"):
             st.caption(f"Signed in as {st.session_state['user']} ({st.session_state['role']})")
+        elif not ACCOUNTS.exists():
+            st.caption("Open demo: sign-in turns on when the first reviewer account is added.")
             if st.button("Sign out"):
                 st.session_state.clear()
                 st.rerun()
