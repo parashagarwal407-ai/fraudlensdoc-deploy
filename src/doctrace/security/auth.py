@@ -14,6 +14,7 @@ import getpass
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import struct
@@ -69,7 +70,64 @@ class Accounts:
         self._load()
 
     def _load(self) -> None:
-        self.users = json.loads(self.path.read_text()) if self.path.exists() else {}
+        if not self.path.exists():
+            self.users = {}
+            return
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            raise ValueError("reviewer account file is malformed") from exc
+        if not isinstance(loaded, dict) or any(
+            not self._valid_account(user, account) for user, account in loaded.items()
+        ):
+            raise ValueError("reviewer account file has an invalid structure")
+        self.users = loaded
+
+    @staticmethod
+    def _valid_account(user: object, account: object) -> bool:
+        if (not isinstance(user, str) or not user or user != user.strip()
+                or not isinstance(account, dict)):
+            return False
+        required = {"password", "secret", "role", "last_step", "fails", "locked_until"}
+        if not required.issubset(account):
+            return False
+        stored, secret, role = account["password"], account["secret"], account["role"]
+        if (not isinstance(stored, str) or len(stored) != 97
+                or not isinstance(secret, str) or len(secret) != 32 or role not in ROLES):
+            return False
+        salt, separator, digest = stored.partition("$")
+        try:
+            valid_password = (separator == "$" and len(bytes.fromhex(salt)) == 16
+                              and len(bytes.fromhex(digest)) == _SCRYPT["dklen"])
+            valid_secret = len(base64.b32decode(secret, casefold=False)) == 20
+        except (ValueError, TypeError):
+            return False
+        last_step, fails, locked_until = (account["last_step"], account["fails"],
+                                         account["locked_until"])
+        if (not isinstance(locked_until, (int, float)) or isinstance(locked_until, bool)):
+            return False
+        try:
+            finite_lock = math.isfinite(locked_until)
+        except OverflowError:
+            return False
+        valid_counters = (
+            isinstance(last_step, int) and not isinstance(last_step, bool) and last_step >= 0
+            and isinstance(fails, int) and not isinstance(fails, bool)
+            and 0 <= fails < MAX_TRIES
+            and finite_lock and locked_until >= 0
+        )
+        return valid_password and valid_secret and valid_counters
+
+    @classmethod
+    def require_provisioned(cls, path: str | Path) -> Accounts:
+        """Load a valid account store required for reviewer access."""
+        file = Path(path)
+        if not file.is_file():
+            raise FileNotFoundError("reviewer accounts are not provisioned")
+        accounts = cls(file)
+        if not accounts.users:
+            raise ValueError("no reviewer accounts are provisioned")
+        return accounts
 
     def _save(self) -> None:
         """Write a private temporary file, then swap it in, so the file is never half-written."""

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import csv
 import random
+import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -94,6 +96,82 @@ def _samples_page() -> AppTest:
     head = src.split("\nif sign_in():")[0]
     head = head.replace("Path(__file__).resolve().parents[1]", f"Path({str(ROOT)!r})")
     return AppTest.from_string(head + "\npage_samples()\n", default_timeout=90)
+
+
+def _sign_in_page(accounts: Path) -> AppTest:
+    """Run the actual sign-in function without starting demo-data generation."""
+    src = (ROOT / "app" / "streamlit_app.py").read_text(encoding="utf-8")
+    start = src.index("def sign_in() -> bool:")
+    marker = "\n\n# --"
+    end = src.index(marker, start)
+    function = src[start:end]
+    script = (
+        "from pathlib import Path\n"
+        "import streamlit as st\n"
+        "from doctrace.security.auth import Accounts\n"
+        f"ACCOUNTS = Path({str(accounts)!r})\n\n"
+        f"{function}\n\n"
+        "if sign_in():\n"
+        "    st.success('Reviewer interface available.')\n"
+    )
+    return AppTest.from_string(script, default_timeout=30)
+
+
+def test_sign_in_keeps_reviewer_interface_closed_without_account_file(tmp_path):
+    at = _sign_in_page(tmp_path / "missing.json")
+    at.session_state["user"] = "asha"
+    at.session_state["role"] = "lead"
+    at.run()
+    assert not at.exception
+    assert any("Reviewer access is unavailable" in item.value for item in at.error)
+    assert not at.success
+    assert "user" not in at.session_state and "role" not in at.session_state
+
+
+def test_sign_in_accepts_a_session_for_a_valid_provisioned_account(tmp_path):
+    from doctrace.security.auth import Accounts
+
+    path = tmp_path / "accounts.json"
+    Accounts(path).add("asha", "a long password")
+    at = _sign_in_page(path)
+    at.session_state["user"] = "asha"
+    at.session_state["role"] = "reviewer"
+    at.run()
+    assert not at.exception
+    assert any("Reviewer interface available" in item.value for item in at.success)
+
+
+def test_demo_generation_timeout_is_reported_without_traceback(tmp_path, monkeypatch):
+    src = (ROOT / "app" / "streamlit_app.py").read_text(encoding="utf-8")
+    start = src.index("def ensure_demo_data() -> None:")
+    end = src.index("\n\nensure_demo_data()", start)
+    function = src[start:end]
+    root = tmp_path
+    out = root / "bench" / "out"
+    out.mkdir(parents=True)
+    (out / "manifest.csv").write_text("demo\n", encoding="utf-8")
+    script = (
+        "import subprocess\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "import streamlit as st\n"
+        f"ROOT = Path({str(root)!r})\n"
+        "OUT = ROOT / 'bench' / 'out'\n"
+        f"{function}\n"
+        "ensure_demo_data()\n"
+    )
+    calls = []
+
+    def timeout(args, **kwargs):
+        calls.append((args, kwargs))
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    at = AppTest.from_string(script, default_timeout=30).run()
+    assert not at.exception
+    assert any("Demo data could not be prepared" in item.value for item in at.error)
+    assert calls[0][0][0] == str(Path(sys.executable).resolve())
+    assert calls[0][1]["timeout"] == 900
 
 
 @needs_demo

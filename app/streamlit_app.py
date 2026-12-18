@@ -101,11 +101,22 @@ def ensure_demo_data() -> None:
 
     with st.spinner("First start: generating the fictional-bank demo data (about 2 minutes)…"):
         # Separate processes: the benchmark uses a process pool, which can't start inside Streamlit.
-        if not (OUT / "manifest.csv").exists():
+        python = str(Path(sys.executable).resolve())
+        try:
+            if not (OUT / "manifest.csv").exists():
+                subprocess.run(
+                    [python, "-m", "bench.generate", "--seed", "7"],
+                    cwd=ROOT,
+                    check=True,
+                    timeout=900,
+                )
             subprocess.run(
-                [sys.executable, "-m", "bench.generate", "--seed", "7"], cwd=ROOT, check=True
+                [python, "-m", "bench.evaluate"], cwd=ROOT, check=True, timeout=900
             )
-        subprocess.run([sys.executable, "-m", "bench.evaluate"], cwd=ROOT, check=True)
+        except (OSError, subprocess.SubprocessError):
+            st.error("Demo data could not be prepared. Check the application installation and "
+                     "try starting it again.")
+            st.stop()
 
 
 ensure_demo_data()
@@ -432,7 +443,7 @@ def page_upload() -> None:
     fresh: dict = {}
 
     def check(data: bytes, name: str, pair=None, pair_id: str = "") -> Report:
-        key = (hashlib.sha1(data).hexdigest(), name, passwords, claimed, pair_id)
+        key = (hashlib.sha256(data).hexdigest(), name, passwords, claimed, pair_id)
         if key not in cache:
             cache[key] = analyze(data, model, passwords=list(passwords), statement=pair,
                                  name=name, bank=claimed)
@@ -534,7 +545,7 @@ def page_challenge() -> None:
         up = st.file_uploader("Your version", type=["pdf", "jpg", "jpeg", "png"], key="challenge")
     if up is None:
         return
-    key = hashlib.sha1(up.getvalue() + up.name.encode()).hexdigest()
+    key = hashlib.sha256(up.getvalue() + up.name.encode()).hexdigest()
     if st.session_state.get("challenge_key") != key:
         with st.spinner("Checking"):
             st.session_state["challenge_rep"] = analyze(up.getvalue(), load_model(), name=up.name)
@@ -656,7 +667,7 @@ def batch_rings() -> None:
     fresh: dict = {}
 
     def check(name: str, data: bytes, pair: Report | None = None) -> Report:
-        key = (hashlib.sha1(data).hexdigest(), name, passwords, pair.name if pair else "")
+        key = (hashlib.sha256(data).hexdigest(), name, passwords, pair.name if pair else "")
         if key not in cache:
             cache[key] = analyze(data, load_model(), passwords=list(passwords), name=name,
                                  statement=pair.statement if pair else None)
@@ -673,7 +684,7 @@ def batch_rings() -> None:
     start = batch.starting_details([n for n, _ in docs], known)
     with st.expander("Application details (you can edit these)", expanded=not known):
         # a new set of files or a new CSV starts a new table
-        table_key = hashlib.sha1(repr(start).encode()).hexdigest()[:12]
+        table_key = hashlib.sha256(repr(start).encode()).hexdigest()[:12]
         edited = st.data_editor(
             pd.DataFrame([vars(d) for d in start]), hide_index=True, width="stretch",
             key=f"details_{table_key}", disabled=["file"],
@@ -939,8 +950,23 @@ def page_log() -> None:
 
 def sign_in() -> bool:
     """True when the visitor may use the app."""
-    if not ACCOUNTS.exists() or st.session_state.get("user"):
+    try:
+        accounts = Accounts.require_provisioned(ACCOUNTS)
+    except (OSError, ValueError):
+        st.session_state.pop("user", None)
+        st.session_state.pop("role", None)
+        st.error("Reviewer access is unavailable. An administrator must provision or repair "
+                 "the account store.")
+        return False
+
+    user_in_session = st.session_state.get("user")
+    role_in_session = st.session_state.get("role")
+    if (isinstance(user_in_session, str) and isinstance(role_in_session, str)
+            and accounts.users.get(user_in_session, {}).get("role") == role_in_session):
         return True
+    st.session_state.pop("user", None)
+    st.session_state.pop("role", None)
+
     _, mid, _ = st.columns([1, 1.2, 1])
     with mid, st.form("sign_in"):
         st.header("FraudLensDoc")
@@ -948,7 +974,13 @@ def sign_in() -> bool:
         password = st.text_input("Password", type="password")
         code = st.text_input("6-digit code from your authenticator app", max_chars=6)
         if st.form_submit_button("Sign in", type="primary", width="stretch"):
-            role = Accounts(ACCOUNTS).sign_in(user.strip(), password, code)
+            try:
+                role = accounts.sign_in(user.strip(), password, code)
+            except (OSError, ValueError):
+                st.session_state.pop("user", None)
+                st.session_state.pop("role", None)
+                st.error("Reviewer access is unavailable. Contact an administrator.")
+                return False
             if role:
                 st.session_state.update(user=user.strip(), role=role)
                 st.rerun()
