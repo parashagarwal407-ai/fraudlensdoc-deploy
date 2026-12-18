@@ -152,22 +152,34 @@ SAMPLES = {
 }
 
 st.set_page_config(page_title="FraudLensDoc", page_icon="ðŸ”Ž", layout="wide")
-
-
 @st.cache_resource(show_spinner=False)
 def ensure_demo_data() -> None:
-    """Build the fictional-bank demo data once per server if it's missing (fresh cloud host)."""
+    """Build the fictional-bank demo data once per server if it's missing."""
     if (OUT / "analysis.json").exists():
         return
     import subprocess
 
-    with st.spinner("First start: generating the fictional-bank demo data (about 2 minutes)â€¦"):
-        # Separate processes: the benchmark uses a process pool, which can't start inside Streamlit.
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(ROOT / "src"), str(ROOT), env.get("PYTHONPATH", "")]
+    )
+
+    with st.spinner("First start: generating the fictional-bank demo data (about 2 minutes)..."):
         if not (OUT / "manifest.csv").exists():
             subprocess.run(
-                [sys.executable, "-m", "bench.generate", "--seed", "7"], cwd=ROOT, check=True
+                [sys.executable, "-m", "bench.generate", "--seed", "7"],
+                cwd=ROOT,
+                check=True,
+                env=env,
             )
-        subprocess.run([sys.executable, "-m", "bench.evaluate"], cwd=ROOT, check=True)
+        subprocess.run(
+            [sys.executable, "-m", "bench.evaluate"],
+            cwd=ROOT,
+            check=True,
+            env=env,
+        )
+
+
 
 
 ensure_demo_data()
