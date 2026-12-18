@@ -30,7 +30,13 @@ from doctrace.parse.pdf import parse_pdf
 from doctrace.parse.statement import parse_statement
 from doctrace.pipeline import analyze
 from doctrace.security import auth
-from doctrace.security.audit import AuditLog
+from doctrace.security.audit import (
+    FOLDER_SETTING,
+    AuditLog,
+    LogChanged,
+    checkpoint_folder,
+    checkpoint_for,
+)
 from doctrace.security.auth import Accounts, totp
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -205,6 +211,116 @@ def test_logs_written_before_this_change_still_verify(tmp_path):
     log.path.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in log.entries()),
                         encoding="utf-8")
     assert log.verify() is None and record(log)["n"] == 3 and log.verify() is None
+
+
+# ---------------------------------------------------------------------------- checkpoint
+def checked(tmp_path: Path) -> AuditLog:
+    """A new log with its checkpoint started, as the app does with the first decision."""
+    log = AuditLog(tmp_path / "log.jsonl", tmp_path / "elsewhere" / "head.json")
+    log.initialize_checkpoint()
+    return log
+
+
+def test_the_checkpoint_shows_the_newest_entries_were_removed(tmp_path):
+    log = checked(tmp_path)
+    for _ in range(3):
+        record(log)
+    log.path.write_bytes(b"".join(line + b"\n" for line in log._lines()[:2]))
+    assert log.verify() is None  # the chain alone can't see it
+    assert log.verify_checkpoint() is False
+    with pytest.raises(LogChanged):
+        record(log)
+    assert len(log.entries()) == 2
+
+
+def test_the_checkpoint_shows_a_rebuilt_log(tmp_path):
+    log = checked(tmp_path)
+    record(log, "first")
+    record(log, "second")
+    log.path.unlink()
+    rebuilt = AuditLog(log.path)  # someone writes a fresh, self-consistent log
+    rebuilt.record("asha", "ab" * 32, "hold", "hold", "first")
+    rebuilt.record("asha", "ab" * 32, "hold", "hold", "second")
+    assert log.verify() is None and log.verify_checkpoint() is False
+
+
+def test_a_deleted_log_does_not_match_its_checkpoint(tmp_path):
+    log = checked(tmp_path)
+    record(log)
+    log.path.unlink()
+    assert log.verify_checkpoint() is False
+
+
+def test_a_crash_before_the_checkpoint_is_updated_does_not_stop_recording(tmp_path, monkeypatch):
+    log = checked(tmp_path)
+    record(log)
+    AuditLog(log.path).record("asha", "cd" * 32, "hold", "hold")  # the checkpoint never heard
+    assert log.verify_checkpoint() is True and log.checkpoint_entries == 1
+
+    def no_disk(*_):
+        raise OSError("disk full")
+    monkeypatch.setattr(AuditLog, "_write_checkpoint", no_disk)
+    assert record(log)["n"] == 3  # saved, though the checkpoint couldn't be
+    monkeypatch.undo()
+    assert log.verify_checkpoint() is True and log.checkpoint_entries == 1
+    assert record(log)["n"] == 4
+    assert log.verify() is None and log.checkpoint_entries == 4
+
+
+def test_a_line_cut_off_by_a_crash_does_not_stop_recording(tmp_path):
+    log = checked(tmp_path)
+    record(log)
+    record(log)
+    with open(log.path, "ab") as fh:
+        fh.write(b'{"n": 3, "at": "2026-12')  # the computer stopped mid-write
+    assert log.verify_checkpoint() is True
+    assert record(log)["n"] == 4
+    assert log.verify() == 3 and log.verify_checkpoint() is True
+
+
+def test_reviewers_recording_together_keep_the_checkpoint(tmp_path):
+    log = checked(tmp_path)
+    out = together(8, lambda _: [record(log) for _ in range(4)])
+    assert not [o for o in out if isinstance(o, Exception)]
+    assert len(log.entries()) == 32 and log.verify() is None
+    assert log.verify_checkpoint() is True and log.checkpoint_entries == 32
+    assert not list(log.checkpoint_path.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("saved", ["", "not json", "[]", '{"entries": 1}',
+                                   '{"entries": "1", "head": "x"}', '{"entries": -1, "head": ""}',
+                                   '{"entries": true, "head": ""}'])
+def test_a_damaged_checkpoint_stops_recording(tmp_path, saved):
+    log = checked(tmp_path)
+    record(log)
+    log.checkpoint_path.write_text(saved)
+    assert log.verify_checkpoint() is False
+    with pytest.raises(LogChanged):
+        record(log)
+
+
+def test_starting_a_checkpoint_again_or_on_a_damaged_log_is_refused(tmp_path):
+    log = checked(tmp_path)
+    with pytest.raises(FileExistsError):
+        log.initialize_checkpoint()
+    damaged = AuditLog(tmp_path / "other.jsonl", tmp_path / "other-head.json")
+    record(damaged)
+    damaged.path.write_bytes(damaged.path.read_bytes().replace(b"continue", b"hold"))
+    with pytest.raises(RuntimeError):
+        damaged.initialize_checkpoint()
+    assert not damaged.checkpoint_path.exists()
+
+
+def test_each_log_has_its_own_checkpoint_outside_the_project(tmp_path, monkeypatch):
+    monkeypatch.delenv(FOLDER_SETTING, raising=False)
+    root = Path(__file__).resolve().parents[1]
+    one, two = checkpoint_for(tmp_path / "a.jsonl"), checkpoint_for(tmp_path / "b.jsonl")
+    assert one != two and one.parent == two.parent == checkpoint_folder()
+    assert root not in one.parents
+    if sys.platform != "win32":
+        assert "AppData" not in str(one)  # each system's own place, not a Windows path
+    monkeypatch.setenv(FOLDER_SETTING, str(tmp_path / "drive"))
+    assert checkpoint_for(tmp_path / "a.jsonl").parent == tmp_path / "drive"
 
 
 # ---------------------------------------------------------------------------- API

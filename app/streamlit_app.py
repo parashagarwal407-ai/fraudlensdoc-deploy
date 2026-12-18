@@ -8,10 +8,10 @@ Demo data comes from fictional banks (python -m bench.generate --seed 7).
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -53,7 +53,12 @@ from doctrace.rings.graph import (  # noqa: E402
 )
 from doctrace.router import EXPLAIN, LABELS, RING_HOLD, route  # noqa: E402
 from doctrace.score import learned  # noqa: E402
-from doctrace.security.audit import AuditLog  # noqa: E402
+from doctrace.security.audit import (  # noqa: E402
+    FOLDER_SETTING,
+    AuditLog,
+    LogChanged,
+    checkpoint_for,
+)
 from doctrace.security.auth import Accounts  # noqa: E402
 
 OUT = ROOT / "bench" / "out"
@@ -62,17 +67,9 @@ OUT = ROOT / "bench" / "out"
 PRIVATE_MODEL = ROOT / "data" / "private" / "model.json"
 # Sign-in is required as soon as an account exists (python -m doctrace.security.auth add NAME).
 ACCOUNTS = ROOT / "var" / "accounts.json"
-CHECKPOINT_DIR = Path(
-    os.environ.get(
-        "LOCALAPPDATA",
-        str(Path.home() / "AppData" / "Local"),
-    )
-) / "FraudLensDoc"
-
-LOG = AuditLog(
-    ROOT / "var" / "decisions.jsonl",
-    CHECKPOINT_DIR / "audit-head.json",
-)
+# The checkpoint lives outside the project folder, so removing the newest decisions shows.
+DECISIONS = ROOT / "var" / "decisions.jsonl"
+LOG = AuditLog(DECISIONS, checkpoint_for(DECISIONS))
 CHECK_NAMES = {"integrity": "Document check", "provenance": "Bank fingerprint",
                "ring": "Ring", "bank": "Bank's own record"}
 ICONS = {"continue": "🟢", "aa_step_up": "🟠", "manual_review": "🔴", "hold": "🟣",
@@ -326,9 +323,18 @@ def decision_panel(rep: Report, key: str, ring: str = "") -> None:
                 if last and last[0] == same:  # a second click on the same button
                     st.info(f"Already recorded as entry {last[1]} in the decision log.")
                 else:
-                    e = LOG.record(who, sha, rep.action, choice, why.strip())
-                    st.session_state["last_decision"] = (same, e["n"])
-                    st.success(f"Recorded as entry {e['n']} in the decision log.")
+                    try:
+                        if not LOG.path.exists():  # a new log: nothing to trust yet
+                            with contextlib.suppress(FileExistsError, OSError):
+                                LOG.initialize_checkpoint()
+                        e = LOG.record(who, sha, rep.action, choice, why.strip())
+                    except LogChanged:
+                        st.error("Not recorded. Decisions recorded earlier were removed or "
+                                 "changed, so new ones are paused. The Decision log page "
+                                 "says what to do.")
+                    else:
+                        st.session_state["last_decision"] = (same, e["n"])
+                        st.success(f"Recorded as entry {e['n']} in the decision log.")
 
 
 def ring_panel(rep: Report, key: str, details: dict[str, str] | None = None) -> str:
@@ -874,86 +880,61 @@ def page_results() -> None:
         st.warning("Run `python -m bench.evaluate` first.")
 
 
-
 def page_log() -> None:
     st.header("Decision log")
-    st.markdown(
-        "Each entry is linked to the one before it using a hash. "
-        "The checkpoint provides an additional local integrity check. "
-        "Neither mechanism proves who created an entry."
-    )
-
-    rows = LOG.entries()
-    if not rows:
-        st.info("No decisions yet. Record one at the end of a document check.")
-
-    broken = LOG.verify()
-    checkpoint = LOG.verify_checkpoint()
-
+    st.markdown("Each entry is locked to the one before it, so changing an old decision shows. "
+                "A checkpoint kept outside the project folder also shows if the newest entries "
+                "are removed or the whole log is rebuilt. The log stores the file's fingerprint "
+                "and the decision, never the document.")
+    rows, broken, checkpoint = LOG.entries(), LOG.verify(), LOG.verify_checkpoint()
     if broken:
-        st.error(
-            f"Hash-chain verification failed at entry {broken}. "
-            "The log may have been changed."
-        )
-    elif rows:
-        st.success(
-            f"Hash chain intact: {len(rows)} entries. "
-            f"Current head: {LOG.head[:16]}"
-        )
-
-    if checkpoint is True:
-        st.success("Local checkpoint matches the audit log.")
-    elif checkpoint is False:
-        st.error(
-            "Local checkpoint mismatch. Do not trust or append to this log "
-            "until the discrepancy is investigated."
-        )
-    else:
-        st.warning(
-            "No checkpoint has been initialized. "
-            "The hash chain alone cannot detect replacement of the entire log."
-        )
-
-    if (
-        checkpoint is None
-        and not broken
-        and st.session_state.get("role") == "lead"
-    ):
-        st.warning(
-            "Initializing a checkpoint trusts the log in its current state. "
-            "Do this only after reviewing the existing entries."
-        )
-        if st.button("Initialize audit checkpoint", type="primary"):
-            try:
-                LOG.initialize_checkpoint()
-                st.success("Checkpoint initialized.")
-                st.rerun()
-            except (RuntimeError, FileExistsError, OSError) as exc:
-                st.error(f"Could not initialize checkpoint: {exc}")
-
+        st.error(f"Entry {broken} or the one before it was changed or damaged after it was "
+                 "recorded.")
+    if checkpoint is False:
+        st.error("The log no longer matches its checkpoint: decisions recorded earlier were "
+                 "removed or changed. New decisions are paused until a lead looks into it.")
+        st.caption("Once it's been looked into, move the checkpoint file to a safe place as "
+                   f"evidence, then start a new checkpoint here: `{LOG.checkpoint_path}`")
     if not rows:
+        if not broken and checkpoint is not False:
+            st.info("No decisions yet. Record one at the end of a document check.")
         return
-
+    if not broken and checkpoint is not False:  # no all-clear next to a red warning
+        if checkpoint:
+            st.success(f"{len(rows)} entries, each fitting the one before, and none removed "
+                       f"since the checkpoint. Latest seal: {LOG.head[:16]}")
+        else:
+            st.success(f"{len(rows)} entries, each fitting the one before. Latest seal: "
+                       f"{LOG.head[:16]}")
+    covered = LOG.checkpoint_entries
+    if checkpoint and covered is not None and covered < len(rows):
+        st.caption(f"The checkpoint covers entries 1 to {covered}. It catches up with the next "
+                   "decision.")
+    if checkpoint is None:
+        st.warning("No checkpoint yet, so removing the newest entries wouldn't show.")
+        may_start = not ACCOUNTS.exists() or st.session_state.get("role") == "lead"
+        if may_start and not broken:
+            st.caption("Starting a checkpoint trusts the log as it is now, so look through the "
+                       "entries first.")
+            if st.button("Start the checkpoint", type="primary"):
+                try:
+                    LOG.initialize_checkpoint()
+                except (RuntimeError, FileExistsError, OSError) as exc:
+                    st.error(f"Could not start the checkpoint: {exc}")
+                else:
+                    st.rerun()
+        elif not may_start:
+            st.caption("A lead can start one here.")
+    st.caption("Neither the seal nor the checkpoint proves who made an entry, and someone who "
+               "can change both files on this computer could still hide a change. To keep "
+               f"checkpoints on another drive, set {FOLDER_SETTING}.")
     if st.session_state.get("role") == "reviewer":
-        rows = [
-            r for r in rows
-            if r["user"] == st.session_state["user"]
-        ]
-
-    st.dataframe(
-        pd.DataFrame([{
-            "#": r["n"],
-            "When (UTC)": r["at"][:16].replace("T", " "),
-            "Reviewer": r["user"],
-            "File fingerprint": r["file_sha256"][:12],
-            "Suggested": LABELS.get(r["suggested"]),
-            "Decision": LABELS.get(r["decision"]),
-            "Reason": r["note"],
-        } for r in reversed(rows)]),
-        hide_index=True,
-        width="stretch",
-    )
-
+        rows = [r for r in rows if r["user"] == st.session_state["user"]]
+    st.dataframe(pd.DataFrame([{
+        "#": r["n"], "When (UTC)": r["at"][:16].replace("T", " "), "Reviewer": r["user"],
+        "File fingerprint": r["file_sha256"][:12], "Suggested": LABELS.get(r["suggested"]),
+        "Decision": LABELS.get(r["decision"]), "Reason": r["note"]} for r in reversed(rows)]),
+        hide_index=True, width="stretch")
 
 
 def sign_in() -> bool:

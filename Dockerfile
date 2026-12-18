@@ -1,8 +1,9 @@
 # FraudLensDoc: offline reviewer app with the fictional demo data built in.
 #   docker build -t fraudlensdoc .
 #   docker run --rm -p 8501:8501 fraudlensdoc     then open http://localhost:8501
-# To keep reviewer accounts and the decision log, and to answer only this computer:
-#   docker run --rm -p 127.0.0.1:8501:8501 -v fraudlens-var:/app/var fraudlensdoc
+# To keep reviewer accounts, the decision log and its checkpoint, and to answer only this computer:
+#   docker run --rm -p 127.0.0.1:8501:8501 -v fraudlens-var:/app/var \
+#     -v fraudlens-checkpoint:/app/checkpoint fraudlensdoc
 FROM python:3.11-slim
 
 # system libraries OpenCV needs for reading scans
@@ -22,10 +23,12 @@ COPY app ./app
 COPY api ./api
 COPY tests ./tests
 # Build the fictional benchmark, results and batch once, with fixed seeds, so the app runs offline
-# and never needs to write to them: the account it runs as can only write to var.
+# and never needs to write to them: the account it runs as can only write to var, and to
+# checkpoint, where the decision log's checkpoint is kept apart from the log.
 RUN python -m bench.generate --seed 7 && python -m bench.evaluate && python -m bench.batch
 
-RUN useradd --create-home reviewer && mkdir -p var && chown reviewer var
+ENV FRAUDLENSDOC_CHECKPOINTS=/app/checkpoint
+RUN useradd --create-home reviewer && mkdir -p var checkpoint && chown reviewer var checkpoint
 USER reviewer
 
 EXPOSE 8501

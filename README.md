@@ -184,7 +184,7 @@ A file that was only re-saved by another program carries no Forgery DNA. Before 
 - **Live challenge:** take a genuine fictional statement, edit it any way you like, and see what is caught.
 - Case notes in which every piece of evidence cites its finding.
 - Sign-in with a password and an authenticator code.
-- A decision log that shows if an old entry was changed, as long as a later one is still there. Keeping the latest seal elsewhere also shows if the newest entries were removed.
+- A decision log that shows if an old entry was changed, as long as a later one is still there. A checkpoint kept outside the project folder also shows if the newest entries were removed or the whole log was rebuilt, and new decisions pause until a lead looks into it. Both files are on the same computer, so someone who can change both could still hide a change.
 - An HTTP API for lenders' own systems.
 
 ---
@@ -527,10 +527,11 @@ Run the application:
 docker run --rm -p 8501:8501 fraudlensdoc
 ```
 
-Reviewer accounts and the decision log are lost when that container stops. To keep them, and to answer only this computer:
+Reviewer accounts, the decision log and its checkpoint are lost when that container stops. To keep them, and to answer only this computer:
 
 ```bash
-docker run --rm -p 127.0.0.1:8501:8501 -v fraudlens-var:/app/var fraudlensdoc
+docker run --rm -p 127.0.0.1:8501:8501 -v fraudlens-var:/app/var \
+  -v fraudlens-checkpoint:/app/checkpoint fraudlensdoc
 ```
 
 Open:
