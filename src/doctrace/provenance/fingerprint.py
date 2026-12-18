@@ -125,11 +125,11 @@ class ProvenanceModel:
         return cls(banks)
 
     def save(self, path: str | Path) -> None:
-        Path(path).write_text(json.dumps({"banks": self.banks}, indent=1))
+        Path(path).write_text(json.dumps({"banks": self.banks}, indent=1), encoding="utf-8")
 
     @classmethod
     def load(cls, path: str | Path) -> ProvenanceModel:
-        return cls(json.loads(Path(path).read_text())["banks"])
+        return cls(json.loads(Path(path).read_text(encoding="utf-8"))["banks"])
 
     # ---- use ------------------------------------------------------------------
     def claimed_bank(self, pd: ParsedDoc) -> str | None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+import re
 from typing import Any
 
 from doctrace.pipeline import Report
@@ -27,6 +29,42 @@ STATUS_LABELS = {
 }
 
 
+UNCHECKED = ("locked", "unreadable", "no_text")
+FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def markdown_safe(text: str) -> str:
+    """Text read from a document, shown as plain words: no HTML, no bold, links or maths."""
+    return re.sub(r"([\\`*_\[\]$~])", r"\\\1", html.escape(str(text), quote=False))
+
+
+def csv_safe(value: Any) -> Any:
+    """A spreadsheet runs a cell that starts with = + - @ as a formula. Make it plain text."""
+    if isinstance(value, str) and value.startswith(FORMULA_START) and value != "-":
+        return "'" + value
+    return value
+
+
+def to_csv_bytes(df: Any) -> bytes:
+    """A table as a CSV that is safe to open in a spreadsheet. The byte-order mark lets Excel
+    read the rupee sign and icons as UTF-8."""
+    return df.map(csv_safe).to_csv(index=False).encode("utf-8-sig")
+
+
+def statement_for(payslip: Report, statements: list[Report]) -> Report | None:
+    """The uploaded statement a payslip belongs to: the one that received its net pay, or the
+    first one when none did (the payslip check then reports the mismatch)."""
+    if not statements:
+        return None
+    net = payslip.payslip.values.get("net") if payslip.payslip else None
+    if net is not None:
+        for s in statements:
+            if s.statement and any(t.credit is not None and abs(t.credit - net) <= 1
+                                   for t in s.statement.txns):
+                return s
+    return statements[0]
+
+
 def reasons(rep: Report) -> list[str]:
     if rep.score is None:
         return []
@@ -42,7 +80,7 @@ def summary_row(rep: Report, bank_names: dict[str, str] | None = None) -> dict[s
         "Bank": bank or ("not recognised" if rep.kind == "statement" else "-"),
         "Pages": rep.parsed.page_count or None,
         "Suggested action": STATUS_LABELS[status(rep)],
-        "Risk": round(rep.risk, 2),
+        "Risk": None if status(rep) in UNCHECKED else round(rep.risk, 2),
         "Main reason": why[0] if why else "",
     }
 

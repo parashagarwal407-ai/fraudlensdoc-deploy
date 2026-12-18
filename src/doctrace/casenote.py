@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date
 
 from doctrace.checks import income
-from doctrace.export import MIN_SEVERITY, STATUS_LABELS, status
+from doctrace.export import MIN_SEVERITY, STATUS_LABELS, UNCHECKED, status
 from doctrace.money import format_inr
 from doctrace.pipeline import Report
 
@@ -25,6 +25,20 @@ NEXT = {
              "Ask for an Account Aggregator copy and compare it here.",
              "Check linked applications from the same agent, employer or device.",
              "Give the applicant a chance to explain before any decision."],
+}
+# What the comparison with the bank's own record (Account Aggregator data) showed. Differences
+# are listed as evidence instead.
+BANK_RESULT = {
+    "matches": "Every transaction matches the bank's own record received through the Account "
+               "Aggregator. The name and account number were not compared.",
+    "rows match": "Every amount matches the bank's own record received through the Account "
+                  "Aggregator, but other evidence below isn't settled by it.",
+    "partly covered": "No difference from the bank's own record was found, but that record covers "
+                      "only part of the statement's dates.",
+    "partly read": "No difference from the bank's own record was found, but some rows "
+                   "couldn't be read.",
+    "other account": "The Account Aggregator data received shares almost no rows with this "
+                     "statement, so nothing was concluded from it.",
 }
 
 
@@ -44,13 +58,13 @@ def case_note(rep: Report, bank_name: str = "", ring: str = "", today: date | No
         if inc.usual:
             out.append(f"It shows {len(inc.credits)} salary credit(s), usually "
                        f"{format_inr(inc.usual)}.")
-    if rep.bank_check == "matches":
-        out.append("Every transaction matches the bank's own record received through the Account "
-                   "Aggregator.")
+    if rep.bank_check in BANK_RESULT:
+        out.append(BANK_RESULT[rep.bank_check])
     reasons = [f for f, _ in (rep.score.reasons if rep.score else []) if f.severity >= MIN_SEVERITY]
     out += ["", "## Evidence", ""]
     if not reasons:
-        out.append("No warning signs were found.")
+        out.append("Nothing could be checked, because the file couldn't be read."
+                   if st in UNCHECKED else "No warning signs were found.")
     for i, f in enumerate(reasons, 1):
         out.append(f"{i}. {f.message} [F{i}: {f.check_id}"
                    f"{'' if f.page is None else f', page {f.page + 1}'}]")

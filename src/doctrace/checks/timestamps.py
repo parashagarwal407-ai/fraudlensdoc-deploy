@@ -12,6 +12,7 @@ when the page looks perfect, the sums add up, or the statement is only a scan.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import date, timedelta
 
 from doctrace.finding import Finding
@@ -53,11 +54,22 @@ def _rrn(t: Txn) -> str | None:
     return m.group(1) if m else None
 
 
+def _neighbours_text(st: Statement, i: int, ref: str, when: date | None) -> bool:
+    """Some banks centre the date on a description of several lines, so the lines just below
+    one row can belong to the next. Such a reference fits the neighbour's date."""
+    if when is None or ref in st.txns[i].narration.upper().removesuffix(
+            st.txns[i].wrapped.upper()).replace(" ", ""):
+        return False
+    near = [t.date for t in (*st.txns[max(0, i - 1):i], *st.txns[i + 1:i + 2]) if t.date]
+    return any(abs((when - d).days) <= SLACK_DAYS for d in near)
+
+
 def utr_mismatch(st: Statement) -> list[Finding]:
     bad = []
-    for t in st.txns:
+    for i, t in enumerate(st.txns):
         hit = utr_date(t.narration) if t.date else None
-        if hit and (hit[1] is None or abs((hit[1] - t.date).days) > SLACK_DAYS):
+        if hit and (hit[1] is None or abs((hit[1] - t.date).days) > SLACK_DAYS) \
+                and not _neighbours_text(st, i, *hit):
             bad.append((t, *hit))
     if not bad:
         return []
@@ -87,6 +99,8 @@ def rrn_pattern(st: Statement) -> list[Finding]:
 
 
 def run(st: Statement, ocr: bool = False) -> list[Finding]:
-    if ocr:  # one misread digit could move a date, so a single reference isn't enough
-        return [f for f in utr_mismatch(st) if f.evidence["count"] > 1] + rrn_pattern(st)
+    if ocr:  # one misread digit could move a date, so a single reference isn't enough, and
+        # references aren't read a second time as the sums are: they only add a question
+        found = [f for f in utr_mismatch(st) if f.evidence["count"] > 1] + rrn_pattern(st)
+        return [replace(f, severity=0.3) for f in found]
     return utr_mismatch(st) + rrn_pattern(st)

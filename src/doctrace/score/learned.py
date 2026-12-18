@@ -18,7 +18,7 @@ from doctrace.score.combiner import WEIGHTS
 log = logging.getLogger(__name__)
 MODEL = Path(__file__).parents[1] / "data" / "second_opinion.cbm"
 # Scans are judged by their own rules; bank data settles a case without a model.
-SKIP = ("bank.", "integrity.scan", "integrity.payslip")
+SKIP = ("bank.", "integrity.scan", "integrity.payslip", "integrity.not_read")
 FEATURES = [k for k in WEIGHTS if not k.startswith(SKIP)]
 
 

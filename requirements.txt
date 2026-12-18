@@ -17,7 +17,8 @@ python-multipart==0.0.34
 # sign-in QR code
 qrcode==8.3.1
 # development
-httpx==0.28.1
+httpx==0.28.1  # supabase needs httpx below 0.29
+pikepdf==10.18.4
 pytest==9.2.0
 ruff==0.17.6
 supabase==2.34.3

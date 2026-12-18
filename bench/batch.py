@@ -77,7 +77,7 @@ def build(out: Path = DIR, seed: int = SEED) -> Path:
                      "employer": employer[0], "device": phone, "story": story})
     for name, columns in (("applications.csv", list(rows[0])[:-1]),
                           ("answers.csv", ["file", "application", "story"])):
-        with open(out / name, "w", newline="") as fh:
+        with open(out / name, "w", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
             w.writeheader()
             w.writerows(rows)

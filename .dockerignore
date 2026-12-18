@@ -1,14 +1,16 @@
-data/
-.venv/
-bench/out/
-.git/
-**/__pycache__/
-.pytest_cache/
-.ruff_cache/
-strategy.md
-human.md
-research_notes/
-reports/
-experiments/
-submission/
-var/
+# Only what the Dockerfile copies is sent to the builder, so documents, accounts, logs, keys and
+# notes in this folder can't end up in an image.
+*
+!requirements.txt
+!pyproject.toml
+!src
+!bench
+!app
+!api
+!tests
+bench/out
+**/__pycache__
+**/*.egg-info
+**/.env
+**/secrets.toml
+**/.DS_Store

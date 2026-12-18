@@ -168,10 +168,14 @@ def _rewrite(doc, run, text: str, size: float) -> None:
 
 
 # ---------------------------------------------------------------------------- run
-def build(per_attack: int = 20) -> list[dict]:
+PER_ATTACK = 20
+
+
+def build(per_attack: int = PER_ATTACK) -> list[dict]:
     if DIR.exists():
         shutil.rmtree(DIR)
-    man = [r for r in csv.DictReader(open(OUT / "manifest.csv")) if r["split"] == "test"]
+    with open(OUT / "manifest.csv", encoding="utf-8") as fh:
+        man = [r for r in csv.DictReader(fh) if r["split"] == "test"]
     genuine = [r for r in man if r["set"] == "genuine"]
     edited = [r for r in man if r["set"] == "edited"]
     rng = random.Random(77)
@@ -234,7 +238,7 @@ def check(case: dict) -> dict:
 def main(reuse: bool = False) -> None:
     t0 = time.time()
     if reuse:
-        with open(OUT / "stress.csv") as fh:
+        with open(OUT / "stress.csv", encoding="utf-8") as fh:
             cases = [{k: r[k] for k in ("attack", "file", "truth")} for r in csv.DictReader(fh)]
     else:
         cases = build()
@@ -264,6 +268,9 @@ def main(reuse: bool = False) -> None:
         with_aa = [r for r in rows if "aa" in r]
         caught = f"{sum(r['aa'] == 'differs' for r in with_aa)}/{len(with_aa)}" if with_aa else "-"
         lines.append(f"| {label} | {accused}/{n} | {stopped}/{n} | {caught} |")
+    perfect = sum(r["attack"] == "perfect" for r in res)
+    lines += ["", f"The perfect edit could be made on {perfect} of {PER_ATTACK} sampled "
+              "statements; the others had fewer than two salary credits and were skipped."]
     scans = [r for r in res if r["attack"] == "scan"]
     got, want = sum(r["exact"] for r in scans), sum(r["true_rows"] for r in scans)
     secs = [r["seconds"] for r in res if "scan" in r["attack"]]
@@ -274,8 +281,8 @@ def main(reuse: bool = False) -> None:
               "", f"The stress test took {time.time() - t0:.0f}s."]
     text = "\n".join(lines) + "\n"
     print(text)
-    (OUT / "stress.md").write_text(text)
-    with open(OUT / "stress.csv", "w", newline="") as fh:
+    (OUT / "stress.md").write_text(text, encoding="utf-8")
+    with open(OUT / "stress.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, ["attack", "file", "truth", "action", "risk", "seconds", "rows",
                                 "true_rows", "exact", "aa", "checks"])
         w.writeheader()
