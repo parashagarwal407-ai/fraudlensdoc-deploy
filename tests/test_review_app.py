@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv
 import os
 import random
+import re
 import subprocess
 import sys
 from datetime import date
@@ -93,105 +94,14 @@ needs_demo = pytest.mark.skipif(not (OUT / "manifest.csv").exists(),
 
 def _samples_page() -> AppTest:
     """The Sample documents page on its own (st.navigation can't be driven by AppTest)."""
-    src = (ROOT / "app" / "streamlit_app.py").read_text()
-    head = src.split("\nif sign_in():")[0]
+    src = (ROOT / "app" / "streamlit_app.py").read_text(encoding="utf-8")
+    head = re.split(r"\n# -+ page\n", src)[0]  # everything before sign-in and navigation
     head = head.replace("Path(__file__).resolve().parents[1]", f"Path({str(ROOT)!r})")
     return AppTest.from_string(head + "\npage_samples()\n", default_timeout=90)
 
 
-def _sign_in_page(accounts: Path) -> AppTest:
-    """Run the actual sign-in function without starting demo-data generation."""
-    src = (ROOT / "app" / "streamlit_app.py").read_text(encoding="utf-8")
-    start = src.index("def sign_in() -> bool:")
-    marker = "\n\n# --"
-    end = src.index(marker, start)
-    function = src[start:end]
-    script = (
-        "from pathlib import Path\n"
-        "import streamlit as st\n"
-        "from doctrace.security.auth import Accounts\n"
-        f"ACCOUNTS = Path({str(accounts)!r})\n\n"
-        f"{function}\n\n"
-        "if sign_in():\n"
-        "    st.success('Reviewer interface available.')\n"
-    )
-    return AppTest.from_string(script, default_timeout=30)
-
-
-def test_without_an_account_file_the_app_is_an_open_demo(tmp_path):
-    at = _sign_in_page(tmp_path / "missing.json")
-    at.session_state["user"] = "asha"  # signed in before the accounts were removed
-    at.session_state["role"] = "lead"
-    at.run()
-    assert not at.exception and not at.error
-    assert any("Reviewer interface available" in item.value for item in at.success)
-    assert "user" not in at.session_state and "role" not in at.session_state
-
-
-@pytest.mark.parametrize("stored", ["{}", "not json", "[]", '{"asha": {"role": "lead"}}'])
-def test_an_empty_or_damaged_account_file_keeps_the_app_closed(tmp_path, stored):
-    path = tmp_path / "accounts.json"
-    path.write_text(stored, encoding="utf-8")
-    at = _sign_in_page(path)
-    at.session_state["user"] = "asha"
-    at.session_state["role"] = "lead"
-    at.run()
-    assert not at.exception
-    assert any("Reviewer access is unavailable" in item.value for item in at.error)
-    assert not at.success
-    assert "user" not in at.session_state and "role" not in at.session_state
-
-
-def test_a_removed_account_is_signed_out(tmp_path):
-    from doctrace.security.auth import Accounts
-
-    path = tmp_path / "accounts.json"
-    Accounts(path).add("asha", "a long password")
-    Accounts(path).add("ravi", "another long password")
-    at = _sign_in_page(path)
-    at.session_state["user"] = "ghost"
-    at.session_state["role"] = "lead"
-    at.run()
-    assert not at.success and "user" not in at.session_state
-
-
-def test_sign_in_accepts_a_session_for_a_valid_provisioned_account(tmp_path):
-    from doctrace.security.auth import Accounts
-
-    path = tmp_path / "accounts.json"
-    Accounts(path).add("asha", "a long password")
-    at = _sign_in_page(path)
-    at.session_state["user"] = "asha"
-    at.session_state["role"] = "reviewer"
-    at.run()
-    assert not at.exception
-    assert any("Reviewer interface available" in item.value for item in at.success)
-
-
-def _sidebar(accounts: Path) -> AppTest:
-    src = (ROOT / "app" / "streamlit_app.py").read_text(encoding="utf-8")
-    start = src.index("def sidebar() -> None:")
-    function = src[start:src.index("\n\n# --", start)]
-    script = ("from pathlib import Path\nimport streamlit as st\n"
-              f"ACCOUNTS = Path({str(accounts)!r})\n\n{function}\n\nsidebar()\n")
-    return AppTest.from_string(script, default_timeout=30)
-
-
-def test_signed_in_reviewers_can_sign_out(tmp_path):
-    accounts = tmp_path / "accounts.json"
-    accounts.write_text("{}", encoding="utf-8")
-    at = _sidebar(accounts)
-    at.session_state["user"], at.session_state["role"] = "asha", "lead"
-    at.run()
-    assert [b.label for b in at.sidebar.button] == ["Sign out"]
-    at.sidebar.button[0].click().run()
-    assert "user" not in at.session_state
-
-
-def test_the_open_demo_says_so_and_has_nothing_to_sign_out_of(tmp_path):
-    at = _sidebar(tmp_path / "missing.json").run()
-    assert not at.sidebar.button
-    assert any("Open demo" in c.value for c in at.sidebar.caption)
+# Sign-in on this branch is Supabase's: tests/test_supabase_app.py. The local-account
+# sign-in and sidebar tests live on main.
 
 
 def test_demo_generation_timeout_is_reported_without_traceback(tmp_path, monkeypatch):

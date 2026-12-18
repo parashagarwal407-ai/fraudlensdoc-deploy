@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -81,6 +82,12 @@ COLOURS = {"continue": "#2e7d32", "aa_step_up": "#b26a00", "manual_review": "#c6
 RISK_BAR = st.column_config.ProgressColumn(min_value=0.0, max_value=1.0, format="%.2f")
 MAX_BATCH = 100  # documents per batch on the Rings page
 ORDER = {"hold": 0, "manual_review": 1, "aa_step_up": 2, "continue": 3}
+# A checked sign-in is trusted this long before Supabase is asked again. Asking on every click
+# made each one wait for three or four round trips. The cost: a reviewer whose account or role
+# is removed keeps access for up to this long.
+VERIFY_EVERY = 300  # seconds
+
+
 def supabase_client():
     """Create a Supabase client for the current Streamlit session."""
     return create_client(
@@ -89,11 +96,32 @@ def supabase_client():
     )
 
 
+def failed(what: str, exc: Exception) -> None:
+    """Say what failed without the exception text, which can name tables, buckets or addresses.
+    The details go to the server log."""
+    print(f"{what}: {type(exc).__name__}: {exc}", file=sys.stderr)
+    st.error(f"{what}. Try again, or sign in again if it keeps happening.")
+
+
+def site_url() -> str:
+    """Where password-reset links lead: SITE_URL from the app's secrets, else the address this
+    page was opened at. Supabase also needs the address under Authentication, URL Configuration,
+    Redirect URLs."""
+    try:
+        configured = st.secrets.get("SITE_URL")
+    except Exception:  # noqa: BLE001 - no secrets file at all
+        configured = None
+    url = configured or st.context.url or "http://localhost:8501"
+    return url.split("/~/+")[0].split("?")[0].rstrip("/")
+
+
 def clear_supabase_session() -> None:
     """Clear the current user's authentication state."""
     for key in (
         "sb_access_token",
         "sb_refresh_token",
+        "sb_client",
+        "sb_checked_at",
         "user",
         "role",
     ):
@@ -107,6 +135,12 @@ def restore_supabase_session():
 
     if not access or not refresh:
         return None
+
+    client = st.session_state.get("sb_client")
+    checked = st.session_state.get("sb_checked_at", 0.0)
+    if (client is not None and time.monotonic() - checked < VERIFY_EVERY
+            and st.session_state.get("user") and st.session_state.get("role")):
+        return client
 
     client = supabase_client()
 
@@ -142,6 +176,8 @@ def restore_supabase_session():
 
         st.session_state["user"] = user.email or user.id
         st.session_state["role"] = profiles[0]["role"]
+        st.session_state["sb_client"] = client
+        st.session_state["sb_checked_at"] = time.monotonic()
 
         return client
 
@@ -650,10 +686,7 @@ def page_upload() -> None:
                 stored_document_ids[cache_key] = existing.data["id"]
 
     except Exception as exc:
-        st.error(
-            f"Could not save documents to secure storage: "
-            f"{type(exc).__name__}: {exc}"
-        )
+        failed("Could not save the documents to storage", exc)
         return
 
     passwords = tuple(p.strip() for p in pw_text.split(",") if p.strip())
@@ -1120,7 +1153,7 @@ def page_pending_reviews() -> None:
         ).data or []
 
     except Exception as exc:
-        st.error(f"Could not load pending documents: {type(exc).__name__}: {exc}")
+        failed("Could not load pending documents", exc)
         return
 
     reviewed_ids = {review["document_id"] for review in reviews}
@@ -1176,7 +1209,7 @@ def page_pending_reviews() -> None:
             st.session_state["pending_review_document_id"] = selected_id
 
         except Exception as exc:
-            st.error(f"Could not analyze document: {type(exc).__name__}: {exc}")
+            failed("Could not analyze document", exc)
             return
 
     rep = st.session_state.get("pending_review_report")
@@ -1220,7 +1253,7 @@ def page_library() -> None:
         documents = result.data or []
 
     except Exception as exc:
-        st.error(f"Could not load documents: {type(exc).__name__}: {exc}")
+        failed("Could not load documents", exc)
         return
 
     if not documents:
@@ -1262,7 +1295,7 @@ def page_library() -> None:
                             key=f"save_{doc['id']}",
                         )
                     except Exception as exc:
-                        st.error(f"Download failed: {type(exc).__name__}: {exc}")
+                        failed("Download failed", exc)
 
             if st.session_state.get("role") == "lead":
                 with delete_col:
@@ -1284,9 +1317,7 @@ def page_library() -> None:
                             st.success("Document deleted from storage and library.")
                             st.rerun()
                         except Exception as exc:
-                            st.error(
-                                f"Deletion failed: {type(exc).__name__}: {exc}"
-                            )
+                            failed("Deletion failed", exc)
 
 def page_queue() -> None:
     if not st.session_state.get("user") or st.session_state.get("role") not in ("lead", "reviewer"):
@@ -1351,10 +1382,7 @@ def page_queue() -> None:
             st.info("No uploaded documents in the review queue yet.")
 
     except Exception as exc:
-        st.error(
-            f"Could not load the shared review queue: "
-            f"{type(exc).__name__}: {exc}"
-        )
+        failed("Could not load the shared review queue", exc)
 
     st.divider()
     st.subheader("Simulated application queue")
@@ -1435,7 +1463,7 @@ def page_log() -> None:
                       else "It catches up with the next decision."))
     if checkpoint is None:
         st.warning("No checkpoint yet, so removing the newest entries wouldn't show.")
-        may_start = not ACCOUNTS.exists() or st.session_state.get("role") == "lead"
+        may_start = st.session_state.get("role") == "lead"
         if may_start and not broken:
             st.caption("Starting a checkpoint trusts the log as it is now, so look through the "
                        "entries first.")
@@ -1559,11 +1587,12 @@ def sign_in() -> bool:
                 client = supabase_client()
                 client.auth.reset_password_for_email(
                     reset_email.strip(),
-                    options={"redirect_to": "http://localhost:8501"},
+                    options={"redirect_to": site_url()},
                 )
                 st.success("If the account exists, a recovery email will be sent.")
-            except Exception as exc:
-                st.error(f"Recovery error: {type(exc).__name__}: {exc}")
+            except Exception as exc:  # noqa: BLE001 - the same answer either way
+                print(f"Password reset: {type(exc).__name__}: {exc}", file=sys.stderr)
+                st.success("If the account exists, a recovery email will be sent.")
 
         if submitted:
             try:
@@ -1598,16 +1627,19 @@ def sign_in() -> bool:
                 st.session_state.update({
                     "sb_access_token": session.access_token,
                     "sb_refresh_token": session.refresh_token,
+                    "sb_client": client,
+                    "sb_checked_at": time.monotonic(),  # just checked
                     "user": user.email or user.id,
                     "role": profiles[0]["role"],
                 })
 
                 st.rerun()
 
-            except Exception as exc:
-                st.error(
-                    f"Sign-in failed: {type(exc).__name__}: {exc}"
-                )
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "code", None) == "invalid_credentials":
+                    st.error("That email and password don't match.")
+                else:
+                    failed("Sign-in failed", exc)
 
     return False
 
