@@ -195,6 +195,9 @@ def test_demo_generation_timeout_is_reported_without_traceback(tmp_path, monkeyp
         raise subprocess.TimeoutExpired(args, kwargs["timeout"])
 
     monkeypatch.setattr(subprocess, "run", timeout)
+    from bench import bundle
+
+    monkeypatch.setattr(bundle, "unpack", lambda *a, **k: False)  # no prebuilt copy
     at = AppTest.from_string(script, default_timeout=30).run()
     assert not at.exception
     assert any("Demo data could not be prepared" in item.value for item in at.error)

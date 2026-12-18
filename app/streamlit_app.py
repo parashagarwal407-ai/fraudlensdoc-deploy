@@ -98,6 +98,10 @@ def ensure_demo_data() -> None:
     """Build the fictional-bank demo data once per server if it's missing (fresh cloud host)."""
     if (OUT / "analysis.json").exists():
         return
+    from bench import bundle
+
+    if bundle.unpack(OUT):  # a prebuilt copy made by this same code: seconds, not minutes
+        return
     import subprocess
 
     with st.spinner("First start: generating the fictional-bank demo data (about 2 minutes)…"):

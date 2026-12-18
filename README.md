@@ -446,7 +446,7 @@ The second command installs the `doctrace` package itself. The benchmark scripts
 streamlit run app/streamlit_app.py
 ```
 
-Streamlit will provide a local URL in the terminal. Open it in your browser. On a first start the app builds the fictional-bank demo data itself (about 2 minutes). Running the two benchmark commands below first does the same thing.
+Streamlit will provide a local URL in the terminal. Open it in your browser. On a first start the app unpacks `bench/demo_data.zip`, a prebuilt copy of the fictional demo documents and results (0.7 MB), so it opens in seconds, including on Streamlit Community Cloud. If the benchmark or the checks have changed since that copy was made, the app builds the data itself instead (about 2 minutes). After changing them, rebuild the copy with `python -m bench.generate --seed 7 && python -m bench.evaluate && python -m bench.bundle`.
 
 ### Require sign-in (optional)
 
