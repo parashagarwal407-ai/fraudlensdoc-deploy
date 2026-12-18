@@ -67,8 +67,8 @@ LOG = AuditLog(
 )
 CHECK_NAMES = {"integrity": "Document check", "provenance": "Bank fingerprint",
                "ring": "Ring", "bank": "Bank's own record"}
-ICONS = {"continue": "ðŸŸ¢", "aa_step_up": "ðŸŸ ", "manual_review": "ðŸ”´", "hold": "ðŸŸ£",
-         "locked": "ðŸ”’", "unreadable": "âš ï¸", "no_text": "âšª"}
+ICONS = {"continue": "🟢", "aa_step_up": "🟠", "manual_review": "🔴", "hold": "🟣",
+         "locked": "🔒", "unreadable": "⚠️", "no_text": "⚪"}
 COLOURS = {"continue": "#2e7d32", "aa_step_up": "#b26a00", "manual_review": "#c62828",
            "hold": "#6a1b9a"}
 RISK_BAR = st.column_config.ProgressColumn(min_value=0.0, max_value=1.0, format="%.2f")
@@ -151,7 +151,7 @@ SAMPLES = {
     "A statement from a forgery ring (looks clean on its own)": ("ring", None),
 }
 
-st.set_page_config(page_title="FraudLensDoc", page_icon="ðŸ”Ž", layout="wide")
+st.set_page_config(page_title="FraudLensDoc", page_icon="🔎", layout="wide")
 @st.cache_resource(show_spinner=False)
 def ensure_demo_data() -> None:
     """Build the fictional-bank demo data once per server if it's missing."""
@@ -290,9 +290,9 @@ def show_report(rep: Report, key: str) -> None:
         if not shown:
             st.success("No warning signs found.")
         for f, share in shown:
-            where = f" Â· page {f.page + 1}" if f.page is not None else ""
+            where = f" · page {f.page + 1}" if f.page is not None else ""
             st.markdown(f"**{f.message}**  \n<span style='color:#5b6472;font-size:0.85rem'>"
-                        f"{CHECK_NAMES[f.layer]}{where} Â· adds {share:.2f} to the risk Â· "
+                        f"{CHECK_NAMES[f.layer]}{where} · adds {share:.2f} to the risk · "
                         f"{f.check_id}</span>", unsafe_allow_html=True)
         listed = {id(f) for f, _ in shown}
         more = [f for f in rep.findings if f.severity >= 0.2 and id(f) not in listed]
@@ -643,7 +643,7 @@ def page_upload() -> None:
         st.download_button("Download summary (CSV)", df.to_csv(index=False).encode(),
                            "summary.csv", "text/csv")
         order = sorted(range(len(reports)), key=lambda i: -reports[i].risk)
-        pick = st.selectbox("Open a file", order, format_func=lambda i: f"{rows[i]['File']}  Â·  "
+        pick = st.selectbox("Open a file", order, format_func=lambda i: f"{rows[i]['File']}  ·  "
                             f"{rows[i]['Suggested action']}")
     st.divider()
     rep = reports[pick]
@@ -753,7 +753,7 @@ def page_samples() -> None:
             pair = parse_statement(parse_pdf(OUT / row["pair"]))
     if set_name == "edited":
         st.caption(f"Answer key (hidden from the checks): page {int(row['page']) + 1}, "
-                   f"{row['old']} â†’ {row['new']}.")
+                   f"{row['old']} → {row['new']}.")
     data = (OUT / row["file"]).read_bytes()
     rep = analyze(data, load_model(), statement=pair, name=row["file"])
     show_report(rep, "sample")
@@ -773,7 +773,7 @@ def page_rings() -> None:
         stream_rings()
 
 
-@st.cache_resource(show_spinner="Making the fictional batchâ€¦")
+@st.cache_resource(show_spinner="Making the fictional batch…")
 def sample_batch() -> tuple[list[tuple[str, bytes]], bytes, dict[str, str]]:
     """The ready-made batch: its files, the same files zipped, and the answer key."""
     from bench import batch as maker
@@ -819,7 +819,7 @@ def batch_rings() -> None:
                      if k not in {batch.file_key(n) for n, _ in docs})
     if missing:
         st.warning(f"The CSV lists {len(missing)} file(s) that weren't uploaded: "
-                   f"{', '.join(missing[:5])}{'â€¦' if len(missing) > 5 else ''}")
+                   f"{', '.join(missing[:5])}{'…' if len(missing) > 5 else ''}")
 
     pw = "" if use_sample else st.text_input(
         "Password, if the PDFs are locked", type="password", key="batch_pw",
@@ -836,7 +836,7 @@ def batch_rings() -> None:
         fresh[key] = cache[key]
         return cache[key]
 
-    bar = st.progress(0.0, "Checking the documentsâ€¦")
+    bar = st.progress(0.0, "Checking the documents…")
     reports = []
     for i, (name, data) in enumerate(docs, 1):
         reports.append(check(name, data))
@@ -899,9 +899,9 @@ def batch_rings() -> None:
         c = in_ring.get(a.app_id)
         own, final = route(a.risk), route(a.risk, c.score if c else None)
         rows.append({"Application": a.app_id, "Document risk": max(a.risk, 0.0),
-                     "Checked alone": ("âšª Not checked" if a.app_id in unchecked
+                     "Checked alone": ("⚪ Not checked" if a.app_id in unchecked
                                        else f"{ICONS[own]} {LABELS[own]}"),
-                     "Suggested action": ("âšª Not checked" if a.app_id in unchecked and not c
+                     "Suggested action": ("⚪ Not checked" if a.app_id in unchecked and not c
                                           else f"{ICONS[final]} {LABELS[final]}"),
                      "Ring": f"Group {c.cid}" if c else "",
                      **({"Answer key": answers.get(a.app_id, "")} if use_sample else {}),
