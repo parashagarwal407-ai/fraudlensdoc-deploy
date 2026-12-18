@@ -168,6 +168,32 @@ def test_sign_in_accepts_a_session_for_a_valid_provisioned_account(tmp_path):
     assert any("Reviewer interface available" in item.value for item in at.success)
 
 
+def _sidebar(accounts: Path) -> AppTest:
+    src = (ROOT / "app" / "streamlit_app.py").read_text(encoding="utf-8")
+    start = src.index("def sidebar() -> None:")
+    function = src[start:src.index("\n\n# --", start)]
+    script = ("from pathlib import Path\nimport streamlit as st\n"
+              f"ACCOUNTS = Path({str(accounts)!r})\n\n{function}\n\nsidebar()\n")
+    return AppTest.from_string(script, default_timeout=30)
+
+
+def test_signed_in_reviewers_can_sign_out(tmp_path):
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text("{}", encoding="utf-8")
+    at = _sidebar(accounts)
+    at.session_state["user"], at.session_state["role"] = "asha", "lead"
+    at.run()
+    assert [b.label for b in at.sidebar.button] == ["Sign out"]
+    at.sidebar.button[0].click().run()
+    assert "user" not in at.session_state
+
+
+def test_the_open_demo_says_so_and_has_nothing_to_sign_out_of(tmp_path):
+    at = _sidebar(tmp_path / "missing.json").run()
+    assert not at.sidebar.button
+    assert any("Open demo" in c.value for c in at.sidebar.caption)
+
+
 def test_demo_generation_timeout_is_reported_without_traceback(tmp_path, monkeypatch):
     src = (ROOT / "app" / "streamlit_app.py").read_text(encoding="utf-8")
     start = src.index("def ensure_demo_data() -> None:")

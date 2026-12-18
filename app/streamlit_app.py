@@ -1012,6 +1012,19 @@ def sign_in() -> bool:
     return False
 
 
+def sidebar() -> None:
+    with st.sidebar:
+        st.markdown("### FraudLensDoc")
+        st.caption("Was the file edited? Did the bank really make it? Is it part of a ring?")
+        if st.session_state.get("user"):
+            st.caption(f"Signed in as {st.session_state['user']} ({st.session_state['role']})")
+            if st.button("Sign out"):
+                st.session_state.clear()
+                st.rerun()
+        elif not ACCOUNTS.exists():
+            st.caption("Open demo: sign-in turns on when the first reviewer account is added.")
+
+
 # ---------------------------------------------------------------------------- page
 if sign_in():
     pages = [st.Page(page_upload, title="Check documents", icon=":material/upload_file:",
@@ -1023,14 +1036,5 @@ if sign_in():
              st.Page(page_log, title="Decision log", icon=":material/verified_user:"),
              st.Page(page_results, title="Measured results", icon=":material/monitoring:")]
     nav = st.navigation(pages)
-    with st.sidebar:
-        st.markdown("### FraudLensDoc")
-        st.caption("Was the file edited? Did the bank really make it? Is it part of a ring?")
-        if st.session_state.get("user"):
-            st.caption(f"Signed in as {st.session_state['user']} ({st.session_state['role']})")
-        elif not ACCOUNTS.exists():
-            st.caption("Open demo: sign-in turns on when the first reviewer account is added.")
-            if st.button("Sign out"):
-                st.session_state.clear()
-                st.rerun()
+    sidebar()
     nav.run()
