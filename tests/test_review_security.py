@@ -99,6 +99,33 @@ def test_accounts_added_together_are_all_kept(tmp_path):
     assert len(Accounts(tmp_path / "a.json").users) == 6
 
 
+def test_accounts_added_from_separate_processes_are_all_kept(tmp_path):
+    path = tmp_path / "accounts.json"
+    code = (
+        "import sys; from doctrace.security.auth import Accounts; "
+        "Accounts(sys.argv[1]).add(sys.argv[2], 'a long password')"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{ROOT}",
+    }
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(path), f"user{i}"],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for i in range(4)
+    ]
+    for process in processes:
+        _, error = process.communicate(timeout=90)
+        assert process.returncode == 0, error
+    assert len(Accounts(path).users) == 4
+
+
 def test_unknown_locked_and_wrong_do_the_same_work(tmp_path, monkeypatch):
     path = tmp_path / "a.json"
     Accounts(path).add("asha", PASSWORD)
@@ -134,6 +161,54 @@ def test_names_the_app_could_never_match_are_refused_or_tidied(tmp_path):
         acc.add("   ", PASSWORD)
     secret = acc.add(" asha ", PASSWORD)
     assert acc.sign_in("asha", PASSWORD, totp(secret)) == "reviewer"
+
+
+def test_missing_account_file_cannot_authenticate_or_be_provisioned_for_access(tmp_path):
+    path = tmp_path / "missing.json"
+    assert Accounts(path).sign_in("asha", PASSWORD, "000000") is None
+    with pytest.raises(FileNotFoundError):
+        Accounts.require_provisioned(path)
+    assert not path.exists()
+
+
+def test_unreadable_account_file_is_rejected(tmp_path, monkeypatch):
+    path = tmp_path / "accounts.json"
+    Accounts(path).add("asha", PASSWORD)
+    read_text = Path.read_text
+
+    def deny_read(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("test permission failure")
+        return read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_read)
+    with pytest.raises(PermissionError):
+        Accounts.require_provisioned(path)
+
+
+@pytest.mark.parametrize("contents", [
+    "",
+    "not json",
+    "[]",
+    "null",
+    "{}",
+    '{"asha": []}',
+    '{"asha": {"password": "bad", "secret": "bad", "role": "admin", '
+    '"last_step": 0, "fails": 0, "locked_until": 0}}',
+])
+def test_malformed_empty_and_invalid_account_stores_are_rejected(tmp_path, contents):
+    path = tmp_path / "accounts.json"
+    path.write_text(contents, encoding="utf-8")
+    with pytest.raises(ValueError):
+        Accounts.require_provisioned(path)
+
+
+def test_valid_account_store_authenticates_and_rejects_wrong_credentials(tmp_path):
+    path = tmp_path / "accounts.json"
+    secret = Accounts(path).add("asha", PASSWORD)
+    accounts = Accounts.require_provisioned(path)
+    assert accounts.sign_in("asha", PASSWORD, totp(secret)) == "reviewer"
+    assert Accounts.require_provisioned(path).sign_in("asha", "wrong", totp(secret)) is None
 
 
 def test_accounts_file_stays_private_after_a_leftover_temp_file(tmp_path):
@@ -221,6 +296,12 @@ def checked(tmp_path: Path) -> AuditLog:
     return log
 
 
+def rewrite_checkpoint(audit_log: AuditLog, **changes) -> None:
+    saved = json.loads(audit_log.checkpoint_path.read_text(encoding="utf-8"))
+    saved.update(changes)
+    audit_log.checkpoint_path.write_text(json.dumps(saved), encoding="utf-8")
+
+
 def test_the_checkpoint_shows_the_newest_entries_were_removed(tmp_path):
     log = checked(tmp_path)
     for _ in range(3):
@@ -249,6 +330,59 @@ def test_a_deleted_log_does_not_match_its_checkpoint(tmp_path):
     record(log)
     log.path.unlink()
     assert log.verify_checkpoint() is False
+
+
+def test_checkpoint_rejects_middle_entry_modification_and_refuses_to_append(tmp_path):
+    log = checked(tmp_path)
+    for _ in range(3):
+        record(log)
+    lines = log._lines()
+    middle = json.loads(lines[1])
+    middle["note"] = "changed"
+    lines[1] = json.dumps(middle).encode()
+    log.path.write_bytes(b"\n".join(lines) + b"\n")
+    assert log.verify_checkpoint() is False
+    with pytest.raises(LogChanged):
+        record(log)
+
+
+@pytest.mark.parametrize("mutation", ["delete", "reorder", "malformed", "previous"])
+def test_checkpoint_rejects_invalid_entries_in_covered_prefix(tmp_path, mutation):
+    log = checked(tmp_path)
+    for _ in range(3):
+        record(log)
+    lines = log._lines()
+    if mutation == "delete":
+        del lines[1]
+    elif mutation == "reorder":
+        lines[0], lines[1] = lines[1], lines[0]
+    elif mutation == "malformed":
+        lines[1] = b"\xff"
+    else:
+        middle = json.loads(lines[1])
+        middle["previous"] = "f" * 64
+        lines[1] = json.dumps(middle).encode()
+    log.path.write_bytes(b"\n".join(lines) + b"\n")
+    assert log.verify_checkpoint() is False
+    with pytest.raises(LogChanged):
+        record(log)
+
+
+@pytest.mark.parametrize("changes", [
+    {"entries": 4},
+    {"entries": 2},
+    {"head": "f" * 64},
+    {"log": "elsewhere.jsonl"},
+    {"updated_at": "not a timestamp"},
+])
+def test_checkpoint_rejects_inconsistent_checkpoint_metadata(tmp_path, changes):
+    log = checked(tmp_path)
+    for _ in range(3):
+        record(log)
+    rewrite_checkpoint(log, **changes)
+    assert log.verify_checkpoint() is False
+    with pytest.raises(LogChanged):
+        record(log)
 
 
 def test_a_crash_before_the_checkpoint_is_updated_does_not_stop_recording(tmp_path, monkeypatch):
@@ -285,6 +419,37 @@ def test_reviewers_recording_together_keep_the_checkpoint(tmp_path):
     assert len(log.entries()) == 32 and log.verify() is None
     assert log.verify_checkpoint() is True and log.checkpoint_entries == 32
     assert not list(log.checkpoint_path.parent.glob("*.tmp"))
+
+
+def test_audit_writers_from_separate_processes_keep_the_checkpoint(tmp_path):
+    path, checkpoint = tmp_path / "log.jsonl", tmp_path / "head.json"
+    log = AuditLog(path, checkpoint)
+    log.initialize_checkpoint()
+    code = (
+        "import sys; from doctrace.security.audit import AuditLog; "
+        "log = AuditLog(sys.argv[1], sys.argv[2]); "
+        "[log.record('reviewer', 'ab' * 32, 'hold', 'continue') for _ in range(4)]"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{ROOT}",
+    }
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(path), str(checkpoint)],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(3)
+    ]
+    for process in processes:
+        _, error = process.communicate(timeout=90)
+        assert process.returncode == 0, error
+    assert len(log.entries()) == 12
+    assert log.verify() is None and log.verify_checkpoint() is True
 
 
 @pytest.mark.parametrize("saved", ["", "not json", "[]", '{"entries": 1}',

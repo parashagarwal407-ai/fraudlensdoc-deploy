@@ -5,6 +5,7 @@ data/private/
 __pycache__/
 *.py[cod]
 .venv/
+.venv-311/
 venv/
 *.egg-info/
 .pytest_cache/

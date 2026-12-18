@@ -66,9 +66,24 @@ def _parse(line: bytes) -> dict[str, Any] | None:
     """The entry on one line, or None if it was cut off or isn't an entry."""
     try:
         entry = json.loads(line)
-    except (ValueError, RecursionError):
+    except (UnicodeError, ValueError, RecursionError):
         return None
     return entry if isinstance(entry, dict) and entry.keys() >= FIELDS else None
+
+
+def _valid_entry(entry: dict[str, Any] | None, number: int, previous: str) -> bool:
+    """Whether an entry has the expected types, sequence number, link and digest."""
+    if entry is None:
+        return False
+    if type(entry.get("n")) is not int or entry["n"] != number:
+        return False
+    if any(not isinstance(entry.get(key), str) for key in
+           ("at", "user", "file_sha256", "suggested", "decision", "note", "previous", "hash")):
+        return False
+    try:
+        return entry["previous"] == previous and entry["hash"] == _digest(entry)
+    except (TypeError, ValueError, RecursionError):
+        return False
 
 
 class AuditLog:
@@ -121,7 +136,7 @@ class AuditLog:
                 fh.flush()
                 os.fsync(fh.fileno())
 
-            if checkpoint_status is True:
+            if checkpoint_status is True and self.verify() is None:
                 # if this fails, the decision is still saved and the page shows the checkpoint
                 # is behind; the next decision brings it up to date
                 with contextlib.suppress(OSError):
@@ -135,21 +150,37 @@ class AuditLog:
         """
         previous = GENESIS
         for i, e in enumerate(map(_parse, self._lines()), 1):
-            if e is None or e["n"] != i or e["previous"] != previous or e["hash"] != _digest(e):
+            if e is None or not _valid_entry(e, i, previous):
                 return i
             previous = e["hash"]
         return None
 
     def _saved(self) -> tuple[int, str] | None:
         """(entries, head) from the checkpoint, or None if there isn't one or it can't be read."""
-        assert self.checkpoint_path is not None
+        if self.checkpoint_path is None:
+            raise RuntimeError("No checkpoint path has been configured.")
         try:
             saved = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-            n, head = saved["entries"], saved["head"]
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
             return None
-        ok = isinstance(n, int) and not isinstance(n, bool) and n >= 0 and isinstance(head, str)
-        return (n, head) if ok else None
+        if not isinstance(saved, dict):
+            return None
+        n, head = saved.get("entries"), saved.get("head")
+        log_path, updated_at = saved.get("log"), saved.get("updated_at")
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+            return None
+        if (not isinstance(head, str) or len(head) != 64
+                or any(ch not in "0123456789abcdef" for ch in head)):
+            return None
+        try:
+            if not isinstance(log_path, str) or Path(log_path).resolve() != self.path.resolve():
+                return None
+            stamp = datetime.fromisoformat(updated_at)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+        if stamp.tzinfo is None or stamp.utcoffset() is None:
+            return None
+        return n, head
 
     @property
     def checkpoint_entries(self) -> int | None:
@@ -172,13 +203,18 @@ class AuditLog:
         if saved is None:
             return False
         n, head = saved
-        if n == 0:
-            return head == GENESIS
         lines = self._lines()
         if len(lines) < n:
             return False
-        last = _parse(lines[n - 1])
-        return last is not None and last["n"] == n and last["hash"] == head == _digest(last)
+        if n == 0:
+            return head == GENESIS
+        previous = GENESIS
+        for number, line in enumerate(lines[:n], 1):
+            entry = _parse(line)
+            if not _valid_entry(entry, number, previous):
+                return False
+            previous = entry["hash"]  # validated as a string by _valid_entry
+        return previous == head
 
     def initialize_checkpoint(self) -> None:
         """Explicitly trust the current intact log as the initial checkpoint."""
@@ -193,7 +229,8 @@ class AuditLog:
 
     def _write_checkpoint(self, entries: int, head: str) -> None:
         """Write a new file and swap it in, so the checkpoint is never half written."""
-        assert self.checkpoint_path is not None
+        if self.checkpoint_path is None:
+            raise RuntimeError("No checkpoint path has been configured.")
         self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "log": str(self.path.resolve()),
