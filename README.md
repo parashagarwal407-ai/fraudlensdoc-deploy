@@ -12,6 +12,10 @@ It combines PDF integrity analysis, bank-document provenance checks, document-le
 
 ---
 
+## Live site
+
+[Open the deployed website](https://fraudlensdoc2026.streamlit.app/)
+
 ## Table of Contents
 
 - [Overview](#overview)
