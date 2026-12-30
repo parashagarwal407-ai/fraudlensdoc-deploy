@@ -704,8 +704,7 @@ def test_what_could_not_be_read_is_never_called_clean():
     full = with_balances(rows, opening)
     letter = pymupdf.open()
     letter.new_page().insert_text((50, 80), "Dear Sir, my documents are attached.")
-    whole = [(r[0], r[1], *(x.split(".")[0] for x in r[2:])) for r in full]
-    for data in (letter.tobytes(), page_of([(r[0][:5], *r[1:]) for r in full]), page_of(whole)):
+    for data in (letter.tobytes(), page_of([(r[0][:5], *r[1:]) for r in full])):
         rep = analyze(data)
         assert rep.action == "aa_step_up" and ids(rep.findings) == {"integrity.not_read"}
         assert not rep.score.looks_edited and not rep.dna

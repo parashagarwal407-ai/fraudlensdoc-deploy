@@ -7,16 +7,17 @@ import re
 INDIAN = re.compile(r"^\d{1,2}(,\d{2})*,\d{3}\.\d{2}$")
 WESTERN = re.compile(r"^\d{1,3}(,\d{3})+\.\d{2}$")
 PLAIN = re.compile(r"^\d+\.\d{1,2}$")  # some banks drop a trailing zero
+WHOLE = re.compile(r"^(\d{1,7}|\d{1,3}(,\d{3})+|\d{1,2}(,\d{2})*,\d{3})$")
 _SUFFIX = re.compile(r"(Cr|Dr|CR|DR)$")
 
 
-def parse_amount(text: str) -> float | None:
+def parse_amount(text: str, whole: bool = False) -> float | None:
     """Return the value of an amount like 1,23,456.00, 2500.5 or -310.00, else None."""
     t = text.strip().replace("₹", "").replace("Rs.", "")
     t = _SUFFIX.sub("", t).strip()
     sign = -1.0 if t.startswith("-") else 1.0  # an overdrawn balance
     t = t.lstrip("-")
-    if not (INDIAN.match(t) or WESTERN.match(t) or PLAIN.match(t)):
+    if not (INDIAN.match(t) or WESTERN.match(t) or PLAIN.match(t) or whole and WHOLE.match(t)):
         return None
     return sign * float(t.replace(",", ""))
 

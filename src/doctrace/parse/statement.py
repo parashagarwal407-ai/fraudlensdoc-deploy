@@ -121,7 +121,7 @@ def _suffix(row: list[Word], w: Word) -> tuple[str | None, Word | None]:
 
 def _balance(row: list[Word], w: Word) -> float:
     """A balance with its sign: 'Dr' means the account is overdrawn."""
-    value = parse_amount(w.text)
+    value = parse_amount(w.text, whole=True)
     return -abs(value) if _suffix(row, w)[0] == "debit" else value
 
 
@@ -141,7 +141,7 @@ def _labelled_balance(row: list[Word], label: str) -> Word | None:
     at = next((i for i, w in enumerate(row) if label in w.text.lower()), len(row))
     found = None
     for w in row[at + 1:]:
-        if parse_amount(w.text) is not None:
+        if parse_amount(w.text, whole=True) is not None:
             found = w
         elif found and w.text.strip(".:-()").isalpha() and not _direction(w.text):
             break
@@ -306,12 +306,16 @@ def parse_statement(pd: ParsedDoc) -> Statement:
         if cols is None:
             continue
         left = min(a for a, _ in cols.values())
+        right = max(b for _, b in cols.values()) + COLUMN_GAP
         line = 0
         for row in page_rows[start:]:
             row = _dedupe_overlays(row, st)
             tokens = [w.text for w in row]
             lower = " ".join(tokens).lower()
-            amounts = [w for w in row if parse_amount(w.text) is not None]
+            # whole numbers count only under an amount column, so account numbers do not
+            amounts = [w for w in row if parse_amount(w.text) is not None or (
+                not inferred and w.bbox[2] > left and w.bbox[0] < right
+                and parse_amount(w.text, whole=True) is not None)]
             inside = [w for w in amounts if w.bbox[2] > left]
             if not inferred and any(_column(w, cols) != "balance" for w in inside):
                 amounts = inside  # a number left of the amount columns is in the description
@@ -379,7 +383,7 @@ def parse_statement(pd: ParsedDoc) -> Statement:
                     txn.balance, txn.balance_text = _balance(row, w), w.text
                     txn.balance_bbox, txn.balance_word = w.bbox, w
                     continue
-                value = parse_amount(w.text)
+                value = parse_amount(w.text, whole=True)
                 side = _amount_side(row, w, taken) if col == "amount" else col
                 if side:
                     setattr(txn, side, value)
@@ -406,7 +410,7 @@ def _follows(st: Statement, row: list[Word], amounts: list[Word]) -> bool:
     above, balance = st.txns[-1], _balance(row, amounts[-1])
     if above.balance is None:
         return False
-    own = [abs(parse_amount(w.text)) for w in amounts[:-1]]
+    own = [abs(parse_amount(w.text, whole=True)) for w in amounts[:-1]]
     theirs = [abs(x) for x in (above.debit, above.credit, above.unsigned) if x]
     return any(abs(abs(balance - above.balance) - x) <= 0.011 for x in [*own, *theirs])
 

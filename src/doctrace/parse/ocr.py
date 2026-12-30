@@ -27,6 +27,7 @@ MAX_PAGES = 12
 COLUMN_SPACE = 5.0  # points; words closer than this may be pieces of one number
 MAX_REPAIRS = 12  # more doubtful rows than this means the scan is too poor to judge
 WIDE_MARKS = str.maketrans("，．", ",.")  # the reader also knows Chinese punctuation
+_DOTTED = re.compile(r"^-?\d{1,3}([.,]\d{2,3})*[.,]\d{3}$")
 _BROKEN_AMOUNT = re.compile(r"^[\d,.]+[.,]\d{2}$")
 
 
@@ -140,7 +141,11 @@ def _reread(pd: ParsedDoc, page: pymupdf.Page, box: Rect) -> list[float]:
     for dpi in (250, 320, 400):
         result, _ = ocr(page_image(page, dpi, clip), use_det=False, use_cls=False)
         for text, _conf in result or []:
-            value = parse_amount(tidy(text.replace(" ", "")))
+            # blank space can read as a currency sign, and a thousands comma as a point
+            text = re.sub(r"^[^\d-]+", "", text.replace(" ", ""))
+            if _DOTTED.match(text):
+                text = text.replace(".", ",")
+            value = parse_amount(tidy(text), whole=True)
             if value is not None:
                 out.append(value)
     return out
